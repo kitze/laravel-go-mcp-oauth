@@ -4,6 +4,7 @@
 package mcpoauth
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/url"
@@ -73,6 +74,10 @@ type Config struct {
 	// Store persists OAuth clients, codes, access tokens, and refresh tokens.
 	// Defaults to an in-memory thread-safe store.
 	Store Store
+
+	// KeyLookup optionally re-verifies an API key by Caller.APIKeyID instead of
+	// persisting the raw API key inside OAuth code/token records.
+	KeyLookup func(ctx context.Context, apiKeyID string) (*Caller, error)
 
 	// Now returns the current time. Defaults to time.Now().UTC().
 	Now func() time.Time
@@ -276,6 +281,9 @@ func pathMatchesRule(candidatePath, rulePath string) bool {
 	cleanCand := candidatePath
 	if cleanCand == "" {
 		cleanCand = "/"
+	}
+	if rulePath == "" {
+		return cleanCand == "/"
 	}
 	if strings.HasSuffix(rulePath, "/") {
 		// Ensure path.Clean does not escape the prefix.

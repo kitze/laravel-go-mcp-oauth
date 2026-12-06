@@ -33,24 +33,30 @@ type Store interface {
 	PruneExpired(ctx context.Context, now time.Time) (int64, error)
 }
 
+const defaultMemoryPruneThreshold = 256
+
 // MemoryStore is a thread-safe, memory-bounded in-memory Store.
 type MemoryStore struct {
-	mu            sync.RWMutex
-	maxClients    int
-	clients       map[string]*Client
-	authCodes     map[string]*AuthCode
-	accessTokens  map[string]*AccessToken
-	refreshTokens map[string]*RefreshToken
+	mu              sync.RWMutex
+	maxClients      int
+	pruneThreshold  int
+	clients         map[string]*Client
+	authCodes       map[string]*AuthCode
+	accessTokens    map[string]*AccessToken
+	refreshTokens   map[string]*RefreshToken
+	revokedFamilies map[string]time.Time
 }
 
 // NewMemoryStore creates an initialized MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		maxClients:    DefaultMaxClients,
-		clients:       make(map[string]*Client),
-		authCodes:     make(map[string]*AuthCode),
-		accessTokens:  make(map[string]*AccessToken),
-		refreshTokens: make(map[string]*RefreshToken),
+		maxClients:      DefaultMaxClients,
+		pruneThreshold:  defaultMemoryPruneThreshold,
+		clients:         make(map[string]*Client),
+		authCodes:       make(map[string]*AuthCode),
+		accessTokens:    make(map[string]*AccessToken),
+		refreshTokens:   make(map[string]*RefreshToken),
+		revokedFamilies: make(map[string]time.Time),
 	}
 }
 
@@ -100,28 +106,19 @@ func (m *MemoryStore) SaveClient(_ context.Context, client *Client) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if len(m.clients) >= m.maxClients {
-		// Evict expired clients first, then oldest if still full.
+	if _, exists := m.clients[client.ClientID]; !exists && len(m.clients) >= m.maxClients {
+		// Evict ONLY expired clients; never evict live registered clients.
 		now := client.CreatedAt
+		if now.IsZero() {
+			now = time.Now().UTC()
+		}
 		for id, existing := range m.clients {
 			if !existing.ExpiresAt.IsZero() && !now.Before(existing.ExpiresAt) {
 				delete(m.clients, id)
 			}
 		}
 		if len(m.clients) >= m.maxClients {
-			var oldestID string
-			var oldestTime time.Time
-			first := true
-			for id, existing := range m.clients {
-				if first || existing.CreatedAt.Before(oldestTime) {
-					oldestID = id
-					oldestTime = existing.CreatedAt
-					first = false
-				}
-			}
-			if oldestID != "" {
-				delete(m.clients, oldestID)
-			}
+			return ErrClientStoreFull
 		}
 	}
 
@@ -146,6 +143,9 @@ func (m *MemoryStore) GetClient(_ context.Context, clientID string, now time.Tim
 func (m *MemoryStore) SaveAuthCode(_ context.Context, code *AuthCode) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !code.CreatedAt.IsZero() {
+		m.maybePruneLocked(code.CreatedAt)
+	}
 	m.authCodes[code.CodeHash] = cloneAuthCode(code)
 	return nil
 }
@@ -179,6 +179,12 @@ func (m *MemoryStore) ConsumeAuthCode(_ context.Context, codeHash string, now ti
 func (m *MemoryStore) SaveAccessToken(_ context.Context, token *AccessToken) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !token.CreatedAt.IsZero() {
+		m.maybePruneLocked(token.CreatedAt)
+	}
+	if m.isFamilyRevokedLocked(token.FamilyID, token.CreatedAt) {
+		return ErrTokenReused
+	}
 	m.accessTokens[token.TokenHash] = cloneAccessToken(token)
 	return nil
 }
@@ -188,7 +194,7 @@ func (m *MemoryStore) GetAccessToken(_ context.Context, tokenHash string, now ti
 	defer m.mu.RUnlock()
 
 	t, ok := m.accessTokens[tokenHash]
-	if !ok || t.Revoked || !now.Before(t.ExpiresAt) {
+	if !ok || t.Revoked || !now.Before(t.ExpiresAt) || m.isFamilyRevokedLocked(t.FamilyID, now) {
 		return nil, ErrNotFound
 	}
 	return cloneAccessToken(t), nil
@@ -197,6 +203,12 @@ func (m *MemoryStore) GetAccessToken(_ context.Context, tokenHash string, now ti
 func (m *MemoryStore) SaveRefreshToken(_ context.Context, token *RefreshToken) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !token.CreatedAt.IsZero() {
+		m.maybePruneLocked(token.CreatedAt)
+	}
+	if m.isFamilyRevokedLocked(token.FamilyID, token.CreatedAt) {
+		return ErrTokenReused
+	}
 	m.refreshTokens[token.TokenHash] = cloneRefreshToken(token)
 	return nil
 }
@@ -209,7 +221,11 @@ func (m *MemoryStore) GetRefreshToken(_ context.Context, tokenHash string) (*Ref
 	if !ok {
 		return nil, ErrNotFound
 	}
-	return cloneRefreshToken(t), nil
+	cp := cloneRefreshToken(t)
+	if m.isFamilyRevokedLocked(cp.FamilyID, time.Time{}) {
+		cp.Revoked = true
+	}
+	return cp, nil
 }
 
 func (m *MemoryStore) ConsumeRefreshToken(_ context.Context, tokenHash string, now time.Time) (*RefreshToken, error) {
@@ -222,10 +238,10 @@ func (m *MemoryStore) ConsumeRefreshToken(_ context.Context, tokenHash string, n
 	}
 	if t.Used {
 		// Refresh token reuse detected — revoke entire family immediately per OAuth 2.1.
-		m.revokeFamilyLocked(t.FamilyID)
+		m.revokeFamilyLocked(t.FamilyID, now)
 		return nil, ErrTokenReused
 	}
-	if t.Revoked || !now.Before(t.ExpiresAt) {
+	if t.Revoked || !now.Before(t.ExpiresAt) || m.isFamilyRevokedLocked(t.FamilyID, now) {
 		return nil, ErrNotFound
 	}
 	t.Used = true
@@ -235,30 +251,73 @@ func (m *MemoryStore) ConsumeRefreshToken(_ context.Context, tokenHash string, n
 func (m *MemoryStore) RevokeTokenFamily(_ context.Context, familyID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.revokeFamilyLocked(familyID)
+	m.revokeFamilyLocked(familyID, time.Time{})
 	return nil
 }
 
-func (m *MemoryStore) revokeFamilyLocked(familyID string) {
+func (m *MemoryStore) isFamilyRevokedLocked(familyID string, now time.Time) bool {
+	if familyID == "" || m.revokedFamilies == nil {
+		return false
+	}
+	exp, ok := m.revokedFamilies[familyID]
+	if !ok {
+		return false
+	}
+	return exp.IsZero() || now.IsZero() || now.Before(exp)
+}
+
+func (m *MemoryStore) revokeFamilyLocked(familyID string, now time.Time) {
 	if familyID == "" {
 		return
+	}
+	var retainUntil time.Time
+	if !now.IsZero() {
+		retainUntil = now.Add(DefaultRefreshTokenTTL)
 	}
 	for _, at := range m.accessTokens {
 		if at.FamilyID == familyID {
 			at.Revoked = true
+			if at.ExpiresAt.After(retainUntil) {
+				retainUntil = at.ExpiresAt
+			}
 		}
 	}
 	for _, rt := range m.refreshTokens {
 		if rt.FamilyID == familyID {
 			rt.Revoked = true
+			if rt.ExpiresAt.After(retainUntil) {
+				retainUntil = rt.ExpiresAt
+			}
 		}
+	}
+	if m.revokedFamilies == nil {
+		m.revokedFamilies = make(map[string]time.Time)
+	}
+	if prev, ok := m.revokedFamilies[familyID]; !ok || retainUntil.IsZero() || (!prev.IsZero() && retainUntil.After(prev)) {
+		m.revokedFamilies[familyID] = retainUntil
 	}
 }
 
 func (m *MemoryStore) PruneExpired(_ context.Context, now time.Time) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.pruneExpiredLocked(now), nil
+}
 
+func (m *MemoryStore) maybePruneLocked(now time.Time) {
+	if m.pruneThreshold < defaultMemoryPruneThreshold {
+		m.pruneThreshold = defaultMemoryPruneThreshold
+	}
+	total := len(m.authCodes) + len(m.accessTokens) + len(m.refreshTokens) + len(m.revokedFamilies)
+	if total < m.pruneThreshold {
+		return
+	}
+	m.pruneExpiredLocked(now)
+	after := len(m.authCodes) + len(m.accessTokens) + len(m.refreshTokens) + len(m.revokedFamilies)
+	m.pruneThreshold = max(defaultMemoryPruneThreshold, after*2)
+}
+
+func (m *MemoryStore) pruneExpiredLocked(now time.Time) int64 {
 	var pruned int64
 	for id, c := range m.clients {
 		if !c.ExpiresAt.IsZero() && !now.Before(c.ExpiresAt) {
@@ -284,5 +343,11 @@ func (m *MemoryStore) PruneExpired(_ context.Context, now time.Time) (int64, err
 			pruned++
 		}
 	}
-	return pruned, nil
+	for fam, exp := range m.revokedFamilies {
+		if !exp.IsZero() && !now.Before(exp) {
+			delete(m.revokedFamilies, fam)
+			pruned++
+		}
+	}
+	return pruned
 }

@@ -1,15 +1,19 @@
 package mcpoauth
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
 	"go.laravel.com/web"
 )
+
+const maxMCPBatchSize = 64
 
 func applyMCPHeaders(res *web.Response) *web.Response {
 	if res.Header == nil {
@@ -24,26 +28,7 @@ func applyMCPHeaders(res *web.Response) *web.Response {
 }
 
 func jsonRPCError(status int, id any, code int, message string, data any) *web.Response {
-	errObj := map[string]any{
-		"code":    code,
-		"message": message,
-	}
-	if data != nil {
-		errObj["data"] = data
-	}
-	return applyMCPHeaders(web.JSON(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      id,
-		"error":   errObj,
-	}).WithStatus(status))
-}
-
-func jsonRPCResult(id any, result any) *web.Response {
-	return applyMCPHeaders(web.JSON(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      id,
-		"result":  result,
-	}))
+	return applyMCPHeaders(web.JSON(jsonRPCErrorPayload(id, code, message, data)).WithStatus(status))
 }
 
 func (s *Server) resolveCaller(ctx context.Context, r *web.Request, origin string) (*Caller, error) {
@@ -84,6 +69,23 @@ func (s *Server) resolveCaller(ctx context.Context, r *web.Request, origin strin
 				return nil, nil
 			}
 			// Intersect live API key scopes with granted OAuth scopes.
+			allowed := make([]string, 0, 2)
+			for scope := range strings.FieldsSeq(stored.Scope) {
+				if (scope == cfg.ReadScope || scope == cfg.WriteScope) && live.HasScope(scope) {
+					allowed = append(allowed, scope)
+				}
+			}
+			caller = *live
+			caller.ClientID = stored.ClientID
+			caller.Scopes = allowed
+		} else if cfg.KeyLookup != nil && stored.Caller.APIKeyID != "" {
+			live, err := cfg.KeyLookup(ctx, stored.Caller.APIKeyID)
+			if err != nil {
+				return nil, err
+			}
+			if live == nil {
+				return nil, nil
+			}
 			allowed := make([]string, 0, 2)
 			for scope := range strings.FieldsSeq(stored.Scope) {
 				if (scope == cfg.ReadScope || scope == cfg.WriteScope) && live.HasScope(scope) {
@@ -166,9 +168,31 @@ func (s *Server) handleMCPPost(r *web.Request) *web.Response {
 		return jsonRPCError(http.StatusBadRequest, nil, ErrCodeParse, "Parse error", nil)
 	}
 
-	var rawAny any
-	if err := json.Unmarshal(rawBody, &rawAny); err != nil {
+	rawAny, err := decodeJSONUseNumber(rawBody)
+	if err != nil {
 		return jsonRPCError(http.StatusBadRequest, nil, ErrCodeParse, "Parse error", nil)
+	}
+
+	if batch, isBatch := rawAny.([]any); isBatch {
+		if len(batch) == 0 || len(batch) > maxMCPBatchSize {
+			return jsonRPCError(http.StatusBadRequest, nil, ErrCodeInvalidRequest, "Invalid Request", nil)
+		}
+		responses := make([]map[string]any, 0, len(batch))
+		for _, item := range batch {
+			obj, ok := item.(map[string]any)
+			if !ok {
+				responses = append(responses, jsonRPCErrorPayload(nil, ErrCodeInvalidRequest, "Invalid Request", nil))
+				continue
+			}
+			payload, isNotif := s.dispatchMCPObject(r.Context(), cfg, origin, mcpPath, *caller, obj)
+			if !isNotif && payload != nil {
+				responses = append(responses, payload)
+			}
+		}
+		if len(responses) == 0 {
+			return applyMCPHeaders(web.Text("").WithStatus(http.StatusAccepted))
+		}
+		return applyMCPHeaders(web.JSON(responses))
 	}
 
 	obj, ok := rawAny.(map[string]any)
@@ -188,6 +212,64 @@ func (s *Server) handleMCPPost(r *web.Request) *web.Response {
 		return applyMCPHeaders(web.Text("").WithStatus(http.StatusAccepted))
 	}
 
+	payload, _ := s.dispatchMCPObject(r.Context(), cfg, origin, mcpPath, *caller, obj)
+	return applyMCPHeaders(web.JSON(payload))
+}
+
+func decodeJSONUseNumber(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var val any
+	if err := dec.Decode(&val); err != nil {
+		return nil, err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("trailing JSON data")
+	}
+	return val, nil
+}
+
+func jsonRPCErrorPayload(id any, code int, message string, data any) map[string]any {
+	errObj := map[string]any{
+		"code":    code,
+		"message": message,
+	}
+	if data != nil {
+		errObj["data"] = data
+	}
+	return map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error":   errObj,
+	}
+}
+
+func jsonRPCResultPayload(id any, result any) map[string]any {
+	return map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"result":  result,
+	}
+}
+
+func (s *Server) dispatchMCPObject(
+	ctx context.Context,
+	cfg Config,
+	origin, mcpPath string,
+	caller Caller,
+	obj map[string]any,
+) (map[string]any, bool) {
+	idVal, hasID := obj["id"]
+	jsonrpcVer, _ := obj["jsonrpc"].(string)
+	method, _ := obj["method"].(string)
+	if jsonrpcVer != "2.0" || method == "" {
+		return jsonRPCErrorPayload(idVal, ErrCodeInvalidRequest, "Invalid Request", nil), false
+	}
+	if !hasID {
+		return nil, true
+	}
+
 	switch method {
 	case "initialize":
 		caps := map[string]any{
@@ -196,69 +278,69 @@ func (s *Server) handleMCPPost(r *web.Request) *web.Response {
 		if s.hasResources() {
 			caps["resources"] = map[string]any{"listChanged": false}
 		}
-		return jsonRPCResult(idVal, map[string]any{
+		return jsonRPCResultPayload(idVal, map[string]any{
 			"protocolVersion": MCPProtocolVersion,
 			"capabilities":    caps,
 			"serverInfo": map[string]any{
 				"name":    cfg.AppName,
 				"version": cfg.ServerVersion,
 			},
-		})
+		}), false
 
 	case "ping":
-		return jsonRPCResult(idVal, map[string]any{})
+		return jsonRPCResultPayload(idVal, map[string]any{}), false
 
 	case "tools/list":
-		return jsonRPCResult(idVal, map[string]any{
+		return jsonRPCResultPayload(idVal, map[string]any{
 			"tools": s.toolsListPayload(cfg),
-		})
+		}), false
 
 	case "tools/call":
-		return s.handleToolCall(r.Context(), cfg, origin, mcpPath, *caller, idVal, obj["params"])
+		return s.handleToolCallPayload(ctx, cfg, origin, mcpPath, caller, idVal, obj["params"]), false
 
 	case "resources/list":
-		return jsonRPCResult(idVal, map[string]any{
+		return jsonRPCResultPayload(idVal, map[string]any{
 			"resources": s.resourcesListPayload(),
-		})
+		}), false
 
 	case "resources/read":
-		return s.handleResourceRead(r.Context(), cfg, origin, mcpPath, *caller, idVal, obj["params"])
+		return s.handleResourceReadPayload(ctx, cfg, origin, mcpPath, caller, idVal, obj["params"]), false
 
 	default:
-		return jsonRPCError(http.StatusOK, idVal, ErrCodeMethodNotFound, fmt.Sprintf("Method not found: %s", method), nil)
+		return jsonRPCErrorPayload(idVal, ErrCodeMethodNotFound, fmt.Sprintf("Method not found: %s", method), nil), false
 	}
 }
 
-func (s *Server) handleToolCall(
+func (s *Server) handleToolCallPayload(
 	ctx context.Context,
 	cfg Config,
 	origin, mcpPath string,
 	caller Caller,
 	id any,
 	rawParams any,
-) *web.Response {
+) map[string]any {
 	paramsMap, ok := rawParams.(map[string]any)
 	if !ok {
-		return jsonRPCError(http.StatusOK, id, ErrCodeInvalidParams, "Invalid params", nil)
+		return jsonRPCErrorPayload(id, ErrCodeInvalidParams, "Invalid params", nil)
 	}
 	name, _ := paramsMap["name"].(string)
 	if name == "" {
-		return jsonRPCError(http.StatusOK, id, ErrCodeInvalidParams, "Missing tool name", nil)
+		return jsonRPCErrorPayload(id, ErrCodeInvalidParams, "Missing tool name", nil)
 	}
 
 	rt := s.findTool(name)
 	if rt == nil {
-		return jsonRPCError(http.StatusOK, id, ErrCodeInvalidParams, fmt.Sprintf("Unknown tool: %s", name), nil)
+		return jsonRPCErrorPayload(id, ErrCodeInvalidParams, fmt.Sprintf("Unknown tool: %s", name), nil)
 	}
 
 	var argsRaw json.RawMessage
 	if rawArgs, exists := paramsMap["arguments"]; exists && rawArgs != nil {
 		if _, isObj := rawArgs.(map[string]any); !isObj {
-			return jsonRPCError(http.StatusOK, id, ErrCodeInvalidParams, "Tool arguments must be a JSON object", nil)
+			return jsonRPCErrorPayload(id, ErrCodeInvalidParams, "Tool arguments must be a JSON object", nil)
 		}
 		encoded, err := json.Marshal(rawArgs)
 		if err != nil {
-			return jsonRPCError(http.StatusOK, id, ErrCodeInvalidParams, "Invalid tool arguments", nil)
+			return jsonRPCErrorPayload(id, ErrCodeInvalidParams, "Invalid tool arguments", nil)
 		}
 		argsRaw = encoded
 	} else {
@@ -280,7 +362,7 @@ func (s *Server) handleToolCall(
 			`Bearer error="insufficient_scope", scope="%s", resource_metadata="%s/.well-known/oauth-protected-resource%s"`,
 			requiredScope, origin, mcpPath,
 		)
-		return jsonRPCResult(id, map[string]any{
+		return jsonRPCResultPayload(id, map[string]any{
 			"isError": true,
 			"content": []ToolContent{
 				{Type: "text", Text: fmt.Sprintf("Insufficient scope: requires %s", requiredScope)},
@@ -295,10 +377,10 @@ func (s *Server) handleToolCall(
 	if err != nil {
 		var rpcErr *RPCError
 		if errors.As(err, &rpcErr) {
-			return jsonRPCError(http.StatusOK, id, rpcErr.Code, rpcErr.Message, rpcErr.Data)
+			return jsonRPCErrorPayload(id, rpcErr.Code, rpcErr.Message, rpcErr.Data)
 		}
 		// Sanitize internal errors so DB/SQL internals never leak to MCP clients.
-		return jsonRPCResult(id, map[string]any{
+		return jsonRPCResultPayload(id, map[string]any{
 			"isError": true,
 			"content": []ToolContent{
 				{Type: "text", Text: "Tool execution failed."},
@@ -307,43 +389,43 @@ func (s *Server) handleToolCall(
 	}
 
 	if tr, ok := result.(*ToolResult); ok && tr != nil {
-		return jsonRPCResult(id, tr)
+		return jsonRPCResultPayload(id, tr)
 	}
 	if tr, ok := result.(ToolResult); ok {
-		return jsonRPCResult(id, tr)
+		return jsonRPCResultPayload(id, tr)
 	}
 
 	encoded, err := json.Marshal(result)
 	if err != nil {
-		return jsonRPCError(http.StatusOK, id, ErrCodeInternal, "Internal error", nil)
+		return jsonRPCErrorPayload(id, ErrCodeInternal, "Internal error", nil)
 	}
-	return jsonRPCResult(id, map[string]any{
+	return jsonRPCResultPayload(id, map[string]any{
 		"content": []ToolContent{
 			{Type: "text", Text: string(encoded)},
 		},
 	})
 }
 
-func (s *Server) handleResourceRead(
+func (s *Server) handleResourceReadPayload(
 	ctx context.Context,
 	cfg Config,
 	origin, mcpPath string,
 	caller Caller,
 	id any,
 	rawParams any,
-) *web.Response {
+) map[string]any {
 	paramsMap, ok := rawParams.(map[string]any)
 	if !ok {
-		return jsonRPCError(http.StatusOK, id, ErrCodeInvalidParams, "Invalid params", nil)
+		return jsonRPCErrorPayload(id, ErrCodeInvalidParams, "Invalid params", nil)
 	}
 	uri, _ := paramsMap["uri"].(string)
 	if uri == "" {
-		return jsonRPCError(http.StatusOK, id, ErrCodeInvalidParams, "Missing resource uri", nil)
+		return jsonRPCErrorPayload(id, ErrCodeInvalidParams, "Missing resource uri", nil)
 	}
 
 	rr := s.findResource(uri)
 	if rr == nil {
-		return jsonRPCError(http.StatusOK, id, ErrCodeInvalidParams, fmt.Sprintf("Unknown resource: %s", uri), nil)
+		return jsonRPCErrorPayload(id, ErrCodeInvalidParams, fmt.Sprintf("Unknown resource: %s", uri), nil)
 	}
 
 	if !caller.HasScope(cfg.ReadScope) {
@@ -351,7 +433,7 @@ func (s *Server) handleResourceRead(
 			`Bearer error="insufficient_scope", scope="%s", resource_metadata="%s/.well-known/oauth-protected-resource%s"`,
 			cfg.ReadScope, origin, mcpPath,
 		)
-		return jsonRPCError(http.StatusOK, id, ErrCodeInvalidParams, "Insufficient scope", map[string]any{
+		return jsonRPCErrorPayload(id, ErrCodeInvalidParams, "Insufficient scope", map[string]any{
 			"mcp/www_authenticate": []string{challenge},
 		})
 	}
@@ -360,12 +442,12 @@ func (s *Server) handleResourceRead(
 	if err != nil {
 		var rpcErr *RPCError
 		if errors.As(err, &rpcErr) {
-			return jsonRPCError(http.StatusOK, id, rpcErr.Code, rpcErr.Message, rpcErr.Data)
+			return jsonRPCErrorPayload(id, rpcErr.Code, rpcErr.Message, rpcErr.Data)
 		}
-		return jsonRPCError(http.StatusOK, id, ErrCodeInternal, "Resource read failed.", nil)
+		return jsonRPCErrorPayload(id, ErrCodeInternal, "Resource read failed.", nil)
 	}
 
-	return jsonRPCResult(id, map[string]any{
+	return jsonRPCResultPayload(id, map[string]any{
 		"contents": contents,
 	})
 }

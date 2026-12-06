@@ -228,7 +228,6 @@ func (s *Server) handleRegisterClient(r *web.Request) *web.Response {
 	now := cfg.now()
 	client := &Client{
 		ClientID:                clientID,
-		ClientSecret:            clientSecret,
 		ClientSecretHash:        secretHash,
 		RedirectURIs:            redirectURIs,
 		TokenEndpointAuthMethod: authMethod,
@@ -237,6 +236,9 @@ func (s *Server) handleRegisterClient(r *web.Request) *web.Response {
 	}
 
 	if err := s.Store().SaveClient(r.Context(), client); err != nil {
+		if errors.Is(err, ErrClientStoreFull) {
+			return oauthError(http.StatusTooManyRequests, "temporarily_unavailable", "Client registration capacity reached.")
+		}
 		return web.Fail(err)
 	}
 
@@ -254,10 +256,31 @@ func (s *Server) handleRegisterClient(r *web.Request) *web.Response {
 	}
 	if clientSecret != "" {
 		resp["client_secret"] = clientSecret
-		resp["client_secret_expires_at"] = 0
+		resp["client_secret_expires_at"] = client.ExpiresAt.Unix()
 	}
 
 	return applyCORSHeaders(web.JSON(resp).WithStatus(http.StatusCreated))
+}
+
+func redirectURIMatches(registered, presented string) bool {
+	if registered == presented {
+		return true
+	}
+	// RFC 8252 §7.3 / OAuth 2.1 §8.4.2: loopback http:// redirects allow any port.
+	ru, err1 := url.Parse(registered)
+	pu, err2 := url.Parse(presented)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	if !strings.EqualFold(ru.Scheme, "http") || !strings.EqualFold(pu.Scheme, "http") {
+		return false
+	}
+	if !isLoopbackHost(ru.Hostname()) || !isLoopbackHost(pu.Hostname()) {
+		return false
+	}
+	return strings.EqualFold(ru.Hostname(), pu.Hostname()) &&
+		ru.Path == pu.Path &&
+		ru.RawQuery == pu.RawQuery
 }
 
 func (s *Server) resolveRegisteredClient(ctx context.Context, clientID, redirectURI string) (*Client, error) {
@@ -272,7 +295,9 @@ func (s *Server) resolveRegisteredClient(ctx context.Context, clientID, redirect
 		}
 		return nil, err
 	}
-	if slices.Contains(client.RedirectURIs, redirectURI) {
+	if slices.ContainsFunc(client.RedirectURIs, func(reg string) bool {
+		return redirectURIMatches(reg, redirectURI)
+	}) {
 		return client, nil
 	}
 	return nil, nil
@@ -423,7 +448,14 @@ func (s *Server) handleAuthorizeForm(r *web.Request) *web.Response {
 		html.EscapeString(scope),
 	)
 
-	return applyHTMLSecurityHeaders(web.HTML(page))
+	res := applyHTMLSecurityHeaders(web.HTML(page))
+	// Allow Chromium/Safari form-navigation 303 redirect to the validated callback origin.
+	if parsed, err := url.Parse(redirectURI); err == nil && parsed.Host != "" {
+		callbackOrigin := strings.ToLower(parsed.Scheme) + "://" + parsed.Host
+		res.Header.Set("Content-Security-Policy",
+			"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self' "+callbackOrigin)
+	}
+	return res
 }
 
 type authorizeSubmitInput struct {
@@ -517,6 +549,11 @@ func (s *Server) handleAuthorizeSubmit(r *web.Request) *web.Response {
 	}
 
 	origin := s.CanonicalOrigin(r)
+	cfg := s.Config()
+	persistedAPIKey := rawKey
+	if cfg.KeyLookup != nil && caller.APIKeyID != "" {
+		persistedAPIKey = ""
+	}
 	code, _, err := s.IssueAuthCode(r.Context(), IssueCodeInput{
 		Issuer:        origin,
 		ClientID:      form.ClientID,
@@ -524,7 +561,7 @@ func (s *Server) handleAuthorizeSubmit(r *web.Request) *web.Response {
 		CodeChallenge: form.CodeChallenge,
 		Scope:         form.Scope,
 		Caller:        *caller,
-		APIKey:        rawKey,
+		APIKey:        persistedAPIKey,
 	})
 	if err != nil {
 		if errors.Is(err, ErrInvalidScope) {
@@ -741,33 +778,48 @@ func (s *Server) handleRefreshTokenGrant(r *web.Request, payload tokenRequest) *
 		return errRes
 	}
 
-	// Atomically rotate the refresh token; replay of a used token revokes the entire family.
-	consumed, err := s.Store().ConsumeRefreshToken(r.Context(), rtHash, now)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrTokenReused) {
-			return oauthError(http.StatusBadRequest, "invalid_grant")
-		}
-		return web.Fail(err)
+	// If this refresh token was already used, trigger atomic reuse detection and family revocation immediately.
+	if stored.Used {
+		_, _ = s.Store().ConsumeRefreshToken(r.Context(), rtHash, now)
+		return oauthError(http.StatusBadRequest, "invalid_grant")
+	}
+	if stored.Revoked || !now.Before(stored.ExpiresAt) {
+		return oauthError(http.StatusBadRequest, "invalid_grant")
 	}
 
-	// Re-verify underlying API key if present so revoked keys cannot refresh.
-	caller := consumed.Caller
-	if consumed.APIKey != "" {
-		liveCaller, err := s.verifyAPIKey(r.Context(), consumed.APIKey)
+	// Re-verify underlying API key BEFORE consuming the refresh token so transient
+	// verifier errors do not burn the token, while confirmed key revocation revokes the family.
+	caller := stored.Caller
+	liveChecked := false
+	if stored.APIKey != "" {
+		liveCaller, err := s.verifyAPIKey(r.Context(), stored.APIKey)
 		if err != nil {
 			return web.Fail(err)
 		}
 		if liveCaller == nil {
-			_ = s.Store().RevokeTokenFamily(r.Context(), consumed.FamilyID)
+			_ = s.Store().RevokeTokenFamily(r.Context(), stored.FamilyID)
 			return oauthError(http.StatusBadRequest, "invalid_grant")
 		}
 		caller = *liveCaller
+		liveChecked = true
+	} else if cfg.KeyLookup != nil && stored.Caller.APIKeyID != "" {
+		liveCaller, err := cfg.KeyLookup(r.Context(), stored.Caller.APIKeyID)
+		if err != nil {
+			return web.Fail(err)
+		}
+		if liveCaller == nil {
+			_ = s.Store().RevokeTokenFamily(r.Context(), stored.FamilyID)
+			return oauthError(http.StatusBadRequest, "invalid_grant")
+		}
+		caller = *liveCaller
+		liveChecked = true
 	}
 
-	// Allow optional scope narrowing on refresh; reject escalation beyond original grant.
-	grantedScope := consumed.Scope
+	// Validate scope narrowing BEFORE consuming the refresh token so an invalid_scope
+	// error does not burn the credential and trigger family revocation on retry.
+	grantedScope := stored.Scope
 	if reqScope := strings.TrimSpace(payload.Scope); reqScope != "" {
-		origScopes := strings.Fields(consumed.Scope)
+		origScopes := strings.Fields(stored.Scope)
 		narrowed := make([]string, 0, len(origScopes))
 		for token := range strings.FieldsSeq(reqScope) {
 			if !slices.Contains(origScopes, token) || !caller.HasScope(token) {
@@ -781,10 +833,10 @@ func (s *Server) handleRefreshTokenGrant(r *web.Request, payload tokenRequest) *
 			return oauthError(http.StatusBadRequest, "invalid_scope")
 		}
 		grantedScope = strings.Join(narrowed, " ")
-	} else if consumed.APIKey != "" {
+	} else if liveChecked {
 		// Intersect with live key scopes so down-scoping propagates across refresh.
 		narrowed := make([]string, 0)
-		for token := range strings.FieldsSeq(consumed.Scope) {
+		for token := range strings.FieldsSeq(stored.Scope) {
 			if caller.HasScope(token) {
 				narrowed = append(narrowed, token)
 			}
@@ -793,6 +845,15 @@ func (s *Server) handleRefreshTokenGrant(r *web.Request, payload tokenRequest) *
 			return oauthError(http.StatusBadRequest, "invalid_grant")
 		}
 		grantedScope = strings.Join(narrowed, " ")
+	}
+
+	// All validations passed — atomically rotate the refresh token.
+	consumed, err := s.Store().ConsumeRefreshToken(r.Context(), rtHash, now)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrTokenReused) {
+			return oauthError(http.StatusBadRequest, "invalid_grant")
+		}
+		return web.Fail(err)
 	}
 
 	return s.mintTokenResponse(r.Context(), origin, consumed.FamilyID, consumed.ClientID, grantedScope, caller, consumed.APIKey)
@@ -825,6 +886,9 @@ func (s *Server) mintTokenResponse(
 		ExpiresAt: now.Add(tokenTTL),
 	}
 	if err := s.Store().SaveAccessToken(ctx, at); err != nil {
+		if errors.Is(err, ErrTokenReused) {
+			return oauthError(http.StatusBadRequest, "invalid_grant")
+		}
 		return web.Fail(err)
 	}
 
@@ -841,6 +905,7 @@ func (s *Server) mintTokenResponse(
 			return web.Fail(err)
 		}
 		rawRefreshToken := RefreshTokenPrefix + rtSuffix
+		rtExpiresAt := now.Add(cfg.EffectiveRefreshTokenTTL())
 		rt := &RefreshToken{
 			TokenHash: HashToken("refresh-token", rawRefreshToken),
 			FamilyID:  familyID,
@@ -850,12 +915,27 @@ func (s *Server) mintTokenResponse(
 			Caller:    caller,
 			APIKey:    apiKey,
 			CreatedAt: now,
-			ExpiresAt: now.Add(cfg.EffectiveRefreshTokenTTL()),
+			ExpiresAt: rtExpiresAt,
 		}
 		if err := s.Store().SaveRefreshToken(ctx, rt); err != nil {
+			if errors.Is(err, ErrTokenReused) {
+				return oauthError(http.StatusBadRequest, "invalid_grant")
+			}
 			return web.Fail(err)
 		}
 		resp["refresh_token"] = rawRefreshToken
+
+		// Extend active client lifetime so valid refresh tokens aren't killed by stale client TTL.
+		if client, err := s.Store().GetClient(ctx, clientID, now); err == nil && client != nil {
+			desiredExp := now.Add(cfg.EffectiveClientTTL())
+			if rtExpiresAt.After(desiredExp) {
+				desiredExp = rtExpiresAt
+			}
+			if desiredExp.After(client.ExpiresAt) {
+				client.ExpiresAt = desiredExp
+				_ = s.Store().SaveClient(ctx, client)
+			}
+		}
 	}
 
 	return applyCORSHeaders(web.JSON(resp))

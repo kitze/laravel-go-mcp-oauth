@@ -46,6 +46,8 @@ var (
 	ErrInvalidScope = errors.New("mcpoauth: invalid scope")
 	// ErrUnknownClient indicates client_id is not registered.
 	ErrUnknownClient = errors.New("mcpoauth: unknown client")
+	// ErrClientStoreFull indicates dynamic client registration capacity is full.
+	ErrClientStoreFull = errors.New("mcpoauth: client store capacity reached")
 )
 
 // RPCError allows tool or resource handlers to return a specific JSON-RPC 2.0 error code.
@@ -197,57 +199,69 @@ func (c Client) GoString() string {
 
 // AuthCode represents a short-lived, single-use PKCE authorization code record.
 type AuthCode struct {
-	CodeHash      string
-	Issuer        string
-	ClientID      string
-	RedirectURI   string
-	CodeChallenge string
-	Scope         string
-	Caller        Caller
-	APIKey        string // Optional underlying API key for live revocation/scope re-checks
-	ExpiresAt     time.Time
-	CreatedAt     time.Time
+	CodeHash      string    `json:"-"`
+	Issuer        string    `json:"issuer"`
+	ClientID      string    `json:"client_id"`
+	RedirectURI   string    `json:"redirect_uri"`
+	CodeChallenge string    `json:"code_challenge"`
+	Scope         string    `json:"scope"`
+	Caller        Caller    `json:"caller"`
+	APIKey        string    `json:"-"` // Optional underlying API key for live revocation/scope re-checks
+	ExpiresAt     time.Time `json:"expires_at"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 func (a AuthCode) String() string {
 	return fmt.Sprintf("AuthCode{ClientID:%q, Scope:%q, APIKey:[REDACTED]}", a.ClientID, a.Scope)
 }
 
+func (a AuthCode) GoString() string {
+	return a.String()
+}
+
 // AccessToken represents an active OAuth 2.1 access token record.
 type AccessToken struct {
-	TokenHash string
-	FamilyID  string
-	Issuer    string
-	ClientID  string
-	Scope     string
-	Caller    Caller
-	APIKey    string
-	ExpiresAt time.Time
-	CreatedAt time.Time
-	Revoked   bool
+	TokenHash string    `json:"-"`
+	FamilyID  string    `json:"family_id"`
+	Issuer    string    `json:"issuer"`
+	ClientID  string    `json:"client_id"`
+	Scope     string    `json:"scope"`
+	Caller    Caller    `json:"caller"`
+	APIKey    string    `json:"-"`
+	ExpiresAt time.Time `json:"expires_at"`
+	CreatedAt time.Time `json:"created_at"`
+	Revoked   bool      `json:"revoked"`
 }
 
 func (t AccessToken) String() string {
 	return fmt.Sprintf("AccessToken{ClientID:%q, FamilyID:%q, Scope:%q, APIKey:[REDACTED]}", t.ClientID, t.FamilyID, t.Scope)
 }
 
+func (t AccessToken) GoString() string {
+	return t.String()
+}
+
 // RefreshToken represents a rotating OAuth 2.1 refresh token record.
 type RefreshToken struct {
-	TokenHash string
-	FamilyID  string
-	Issuer    string
-	ClientID  string
-	Scope     string
-	Caller    Caller
-	APIKey    string
-	ExpiresAt time.Time
-	CreatedAt time.Time
-	Used      bool
-	Revoked   bool
+	TokenHash string    `json:"-"`
+	FamilyID  string    `json:"family_id"`
+	Issuer    string    `json:"issuer"`
+	ClientID  string    `json:"client_id"`
+	Scope     string    `json:"scope"`
+	Caller    Caller    `json:"caller"`
+	APIKey    string    `json:"-"`
+	ExpiresAt time.Time `json:"expires_at"`
+	CreatedAt time.Time `json:"created_at"`
+	Used      bool      `json:"used"`
+	Revoked   bool      `json:"revoked"`
 }
 
 func (t RefreshToken) String() string {
 	return fmt.Sprintf("RefreshToken{ClientID:%q, FamilyID:%q, Scope:%q, APIKey:[REDACTED]}", t.ClientID, t.FamilyID, t.Scope)
+}
+
+func (t RefreshToken) GoString() string {
+	return t.String()
 }
 
 // IsReservedOAuthToken reports whether token uses a reserved mcpoauth prefix.

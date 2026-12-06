@@ -2,7 +2,9 @@ package mcpoauth
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"slices"
@@ -111,13 +113,35 @@ func rawHandler(h web.Handler) http.HandlerFunc {
 		origCtx := r.Context()
 		res := h(web.NewRequest(r).WithContext(origCtx))
 		if res == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"server_error"}`))
 			return
 		}
 		if res.Header != nil {
 			maps.Copy(w.Header(), res.Header)
 		}
 		status := res.Status
+		if cause := res.Cause(); cause != nil {
+			if status == 0 || status == http.StatusOK {
+				status = http.StatusInternalServerError
+			}
+			if status >= 500 {
+				slog.ErrorContext(origCtx, "mcpoauth: handler error", "err", cause)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(status)
+			errCode := "invalid_request"
+			if status >= 500 {
+				errCode = "server_error"
+			}
+			if payload, err := json.Marshal(map[string]any{"error": errCode}); err == nil {
+				_, _ = w.Write(payload)
+			}
+			return
+		}
 		if status == 0 {
 			status = http.StatusOK
 		}

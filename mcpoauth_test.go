@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -727,5 +728,270 @@ func TestRawHandlerPreservesLaravelContext(t *testing.T) {
 	}
 	if !verifierSawService || !toolSawService {
 		t.Fatalf("expected Laravel services context preserved (verifier=%v, tool=%v)", verifierSawService, toolSawService)
+	}
+}
+
+func TestMCPOAuthHardeningFixes(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		now = now.Add(d)
+	}
+
+	var keyLookupCalls int
+	srv := mcpoauth.New(func(cfg *mcpoauth.Config) {
+		cfg.Now = clock
+		cfg.AllowedRedirectPrefixes = []string{
+			"https://app.example.com",
+			"https://claude.ai/api/mcp/auth_callback",
+		}
+		cfg.KeyLookup = func(_ context.Context, apiKeyID string) (*mcpoauth.Caller, error) {
+			keyLookupCalls++
+			if apiKeyID == "key-id-1" {
+				return &mcpoauth.Caller{UserID: "u1", APIKeyID: "key-id-1", Scopes: []string{"demo:read"}}, nil
+			}
+			return nil, nil
+		}
+	})
+	srv.SetKeyVerifier(func(_ context.Context, rawKey string) (*mcpoauth.Caller, error) {
+		if rawKey == "raw_secret_key_1" {
+			return &mcpoauth.Caller{UserID: "u1", APIKeyID: "key-id-1", Scopes: []string{"demo:read"}}, nil
+		}
+		return nil, nil
+	})
+
+	var receivedRecordID int64
+	srv.RegisterTool(mcpoauth.Tool{
+		Name:        "read_record",
+		Description: "Reads a 64-bit integer ID",
+		IsQuery:     true,
+	}, func(_ context.Context, _ mcpoauth.Caller, args json.RawMessage) (any, error) {
+		var p struct {
+			RecordID int64 `json:"record_id"`
+		}
+		if err := json.Unmarshal(args, &p); err != nil {
+			return nil, err
+		}
+		receivedRecordID = p.RecordID
+		return map[string]any{"record_id": p.RecordID}, nil
+	})
+	app := newTestApp(t, srv, nil)
+
+	// 1. Pathless HTTPS allowlist rule matches exact root and rejects arbitrary paths.
+	cfgSnap := srv.Config()
+	if !cfgSnap.IsRedirectAllowed("https://app.example.com") || !cfgSnap.IsRedirectAllowed("https://app.example.com/") {
+		t.Fatal("pathless allowlist rule should match exact root")
+	}
+	if cfgSnap.IsRedirectAllowed("https://app.example.com/evil") {
+		t.Fatal("pathless allowlist rule must NOT match arbitrary subpaths")
+	}
+
+	// 2. Register confidential client: plaintext ClientSecret must NOT be persisted in Store,
+	//    and client_secret_expires_at must report actual expiry.
+	regRec, regBody := postJSON(t, app, "/oauth/register", map[string]any{
+		"redirect_uris":              []string{"http://127.0.0.1:40000/cb", "https://claude.ai/api/mcp/auth_callback"},
+		"token_endpoint_auth_method": "client_secret_post",
+	}, nil)
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("register status=%d body=%s", regRec.Code, regRec.Body.String())
+	}
+	clientID := regBody["client_id"].(string)
+	clientSecret := regBody["client_secret"].(string)
+	if exp, ok := regBody["client_secret_expires_at"].(float64); !ok || exp <= 0 {
+		t.Fatalf("expected non-zero client_secret_expires_at, got %v", regBody["client_secret_expires_at"])
+	}
+	storedClient, err := srv.Store().GetClient(context.Background(), clientID, clock())
+	if err != nil {
+		t.Fatalf("GetClient: %v", err)
+	}
+	if storedClient.ClientSecret != "" {
+		t.Fatalf("plaintext ClientSecret was persisted in Store")
+	}
+
+	// 3. Consent form CSP includes validated callback origin in form-action for Chromium redirects.
+	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	challenge := mcpoauth.SHA256Base64URL(verifier)
+	formURL := "/oauth/authorize?response_type=code&code_challenge_method=S256" +
+		"&code_challenge=" + url.QueryEscape(challenge) +
+		"&client_id=" + url.QueryEscape(clientID) +
+		"&redirect_uri=" + url.QueryEscape("https://claude.ai/api/mcp/auth_callback")
+	formRec := doReq(t, app, http.MethodGet, formURL, "", nil, nil)
+	if formRec.Code != http.StatusOK {
+		t.Fatalf("consent form status=%d", formRec.Code)
+	}
+	csp := formRec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "form-action 'self' https://claude.ai") {
+		t.Fatalf("CSP missing validated callback origin in form-action: %q", csp)
+	}
+
+	// 4. Loopback redirect URI accepts dynamic ephemeral port (RFC 8252 §7.3) and omits raw APIKey when KeyLookup is set.
+	dynamicCB := "http://127.0.0.1:54321/cb"
+	authRec, _ := postForm(t, app, "/oauth/authorize", url.Values{
+		"client_id":      {clientID},
+		"redirect_uri":   {dynamicCB},
+		"code_challenge": {challenge},
+		"scope":          {"demo:read"},
+		"api_key":        {"raw_secret_key_1"},
+	}, nil)
+	if authRec.Code != http.StatusSeeOther {
+		t.Fatalf("dynamic loopback authorize status=%d body=%s", authRec.Code, authRec.Body.String())
+	}
+	loc, _ := url.Parse(authRec.Header().Get("Location"))
+	code := loc.Query().Get("code")
+
+	// Verify raw APIKey was NOT stored on AuthCode (and JSON/GoString omit it).
+	storedCode, err := srv.Store().GetAuthCode(context.Background(), mcpoauth.HashToken("auth-code", code))
+	if err != nil {
+		t.Fatalf("GetAuthCode: %v", err)
+	}
+	if storedCode.APIKey != "" {
+		t.Fatalf("expected empty APIKey when KeyLookup is configured, got %q", storedCode.APIKey)
+	}
+	if strings.Contains(fmt.Sprintf("%#v", *storedCode), "raw_secret_key_1") {
+		t.Fatal("AuthCode GoString leaked secret")
+	}
+
+	tokRec, tokBody := postForm(t, app, "/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {clientID},
+		"client_secret": {clientSecret},
+		"code":          {code},
+		"redirect_uri":  {dynamicCB},
+		"code_verifier": {verifier},
+	}, nil)
+	if tokRec.Code != http.StatusOK {
+		t.Fatalf("token exchange failed: status=%d body=%s", tokRec.Code, tokRec.Body.String())
+	}
+	accessTok := tokBody["access_token"].(string)
+	refreshTok := tokBody["refresh_token"].(string)
+
+	// 5. Rejected refresh (invalid_scope) must NOT consume the refresh token; corrected retry succeeds!
+	badScopeRec, badScopeBody := postForm(t, app, "/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {clientID},
+		"client_secret": {clientSecret},
+		"refresh_token": {refreshTok},
+		"scope":         {"demo:write"},
+	}, nil)
+	if badScopeRec.Code != http.StatusBadRequest || badScopeBody["error"] != "invalid_scope" {
+		t.Fatalf("invalid_scope refresh: status=%d body=%v", badScopeRec.Code, badScopeBody)
+	}
+
+	// Advance 29 days (still inside 30d refresh TTL) and retry with valid scope — must succeed and extend client TTL!
+	advance(29 * 24 * time.Hour)
+	goodRefRec, goodRefBody := postForm(t, app, "/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {clientID},
+		"client_secret": {clientSecret},
+		"refresh_token": {refreshTok},
+		"scope":         {"demo:read"},
+	}, nil)
+	if goodRefRec.Code != http.StatusOK {
+		t.Fatalf("retry after invalid_scope failed: status=%d body=%s", goodRefRec.Code, goodRefRec.Body.String())
+	}
+	refreshTok2 := goodRefBody["refresh_token"].(string)
+	accessTok2 := goodRefBody["access_token"].(string)
+
+	// Advance 5 more days (day 34, past original 30d ClientTTL) — active client lifetime was extended so refresh still works!
+	advance(5 * 24 * time.Hour)
+	day34Rec, day34Body := postForm(t, app, "/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {clientID},
+		"client_secret": {clientSecret},
+		"refresh_token": {refreshTok2},
+	}, nil)
+	if day34Rec.Code != http.StatusOK {
+		t.Fatalf("day 34 refresh failed due to stale client TTL: status=%d body=%s", day34Rec.Code, day34Rec.Body.String())
+	}
+	accessTok3 := day34Body["access_token"].(string)
+	if keyLookupCalls == 0 {
+		t.Fatal("expected KeyLookup to be called for live re-verification")
+	}
+
+	// 6. Family revocation rejects subsequent SaveAccessToken / SaveRefreshToken in that revoked family!
+	memStore := mcpoauth.NewMemoryStore()
+	if err := memStore.RevokeTokenFamily(context.Background(), "fam-dead"); err != nil {
+		t.Fatalf("RevokeTokenFamily: %v", err)
+	}
+	if err := memStore.SaveAccessToken(context.Background(), &mcpoauth.AccessToken{
+		TokenHash: "h-at", FamilyID: "fam-dead", CreatedAt: clock(), ExpiresAt: clock().Add(time.Hour),
+	}); !errors.Is(err, mcpoauth.ErrTokenReused) {
+		t.Fatalf("SaveAccessToken in revoked family = %v, want ErrTokenReused", err)
+	}
+	if err := memStore.SaveRefreshToken(context.Background(), &mcpoauth.RefreshToken{
+		TokenHash: "h-rt", FamilyID: "fam-dead", CreatedAt: clock(), ExpiresAt: clock().Add(time.Hour),
+	}); !errors.Is(err, mcpoauth.ErrTokenReused) {
+		t.Fatalf("SaveRefreshToken in revoked family = %v, want ErrTokenReused", err)
+	}
+
+	// 7. 64-bit integer tool argument & ID preservation + JSON-RPC 2.0 batch support!
+	_ = accessTok
+	_ = accessTok2
+	authHdr := map[string]string{"Authorization": "Bearer " + accessTok3}
+	rawIntCall := []byte(`{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/call","params":{"name":"read_record","arguments":{"record_id":9007199254740993}}}`)
+	intRec := doReq(t, app, http.MethodPost, "/api/mcp", "application/json", rawIntCall, authHdr)
+	if intRec.Code != http.StatusOK {
+		t.Fatalf("int64 tool call status=%d body=%s", intRec.Code, intRec.Body.String())
+	}
+	if receivedRecordID != 9007199254740993 {
+		t.Fatalf("int64 argument corrupted: got %d, want 9007199254740993", receivedRecordID)
+	}
+	if !strings.Contains(intRec.Body.String(), `"id":9007199254740993`) {
+		t.Fatalf("int64 JSON-RPC id corrupted in response: %s", intRec.Body.String())
+	}
+
+	// Batch containing 2 requests + 1 notification -> HTTP 200 JSON array with 2 responses.
+	batchBody := []byte(`[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]`)
+	batchRec := doReq(t, app, http.MethodPost, "/api/mcp", "application/json", batchBody, authHdr)
+	if batchRec.Code != http.StatusOK {
+		t.Fatalf("batch status=%d body=%s", batchRec.Code, batchRec.Body.String())
+	}
+	var batchResp []map[string]any
+	if err := json.Unmarshal(batchRec.Body.Bytes(), &batchResp); err != nil || len(batchResp) != 2 {
+		t.Fatalf("batch response invalid: len=%d err=%v body=%s", len(batchResp), err, batchRec.Body.String())
+	}
+
+	// Notification-only batch -> HTTP 202 empty body.
+	notifBatch := doReq(t, app, http.MethodPost, "/api/mcp", "application/json", []byte(`[{"jsonrpc":"2.0","method":"notifications/initialized"}]`), authHdr)
+	if notifBatch.Code != http.StatusAccepted || notifBatch.Body.Len() != 0 {
+		t.Fatalf("notification-only batch: status=%d body=%q", notifBatch.Code, notifBatch.Body.String())
+	}
+
+	// Empty batch -> HTTP 400 Invalid Request.
+	emptyBatch := doReq(t, app, http.MethodPost, "/api/mcp", "application/json", []byte(`[]`), authHdr)
+	if emptyBatch.Code != http.StatusBadRequest {
+		t.Fatalf("empty batch status=%d, want 400", emptyBatch.Code)
+	}
+
+	// 8. Client registration capacity refuses new registrations instead of evicting live clients.
+	capStore := mcpoauth.NewMemoryStore()
+	for i := range mcpoauth.DefaultMaxClients {
+		if err := capStore.SaveClient(context.Background(), &mcpoauth.Client{
+			ClientID:  fmt.Sprintf("c-%d", i),
+			CreatedAt: clock(),
+			ExpiresAt: clock().Add(24 * time.Hour),
+		}); err != nil {
+			t.Fatalf("SaveClient %d: %v", i, err)
+		}
+	}
+	if err := capStore.SaveClient(context.Background(), &mcpoauth.Client{
+		ClientID:  "c-overflow",
+		CreatedAt: clock(),
+		ExpiresAt: clock().Add(24 * time.Hour),
+	}); !errors.Is(err, mcpoauth.ErrClientStoreFull) {
+		t.Fatalf("expected ErrClientStoreFull when full of live clients, got %v", err)
+	}
+	// First registered live client must still exist!
+	if _, err := capStore.GetClient(context.Background(), "c-0", clock()); err != nil {
+		t.Fatalf("live client c-0 was evicted: %v", err)
 	}
 }
