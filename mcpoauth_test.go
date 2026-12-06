@@ -1,0 +1,731 @@
+package mcpoauth_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/crypt"
+
+	"github.com/kitze/laravel-go-mcp-oauth"
+)
+
+func newTestApp(t testing.TB, srv *mcpoauth.Server, envVars map[string]string) *laravel.App {
+	t.Helper()
+
+	vars := map[string]string{
+		"APP_ENV":            "testing",
+		"APP_KEY":            crypt.GenerateKey(crypt.AES256CBC),
+		"APP_URL":            "https://api.example.test",
+		"MCP_BASE_URL":       "https://api.example.test",
+		"MCP_APP_NAME":       "DemoApp",
+		"MCP_SERVER_VERSION": "2.4.0",
+		"MCP_READ_SCOPE":     "demo:read",
+		"MCP_WRITE_SCOPE":    "demo:write",
+	}
+	for k, v := range envVars {
+		vars[k] = v
+	}
+	env := config.NewEnv(vars)
+
+	app, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(env),
+		Env:      env,
+		Packages: []laravel.Package{srv},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	return app
+}
+
+func registerTestTools(srv *mcpoauth.Server) {
+	srv.SetKeyVerifier(func(_ context.Context, key string) (*mcpoauth.Caller, error) {
+		switch key {
+		case "rw_key_123":
+			return &mcpoauth.Caller{
+				UserID:   "1",
+				Scopes:   []string{"demo:read", "demo:write"},
+				APIKeyID: "1",
+				IsPro:    true,
+			}, nil
+		case "ro_key_123":
+			return &mcpoauth.Caller{
+				UserID:   "2",
+				Scopes:   []string{"demo:read"},
+				APIKeyID: "2",
+			}, nil
+		case "empty_scope_key":
+			return &mcpoauth.Caller{
+				UserID:   "3",
+				Scopes:   []string{},
+				APIKeyID: "3",
+			}, nil
+		default:
+			return nil, nil
+		}
+	})
+
+	srv.RegisterTool(mcpoauth.Tool{
+		Name:        "list_items",
+		Description: "List items",
+		IsQuery:     true,
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		RESTHint:    "GET /api/rest/items",
+	}, func(_ context.Context, caller mcpoauth.Caller, _ json.RawMessage) (any, error) {
+		return map[string]any{"items": []string{"a", "b"}, "user": caller.UserID}, nil
+	})
+
+	// Deliberately named get_* with IsQuery=false to verify name heuristics never override auth.
+	srv.RegisterTool(mcpoauth.Tool{
+		Name:        "get_or_create_secret",
+		Description: "Mutating tool with get_ prefix",
+		IsQuery:     false,
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}, func(_ context.Context, _ mcpoauth.Caller, _ json.RawMessage) (any, error) {
+		return map[string]any{"created": true}, nil
+	})
+
+	srv.RegisterTool(mcpoauth.Tool{
+		Name:        "failing_tool",
+		Description: "Returns an internal DB error",
+		IsQuery:     true,
+	}, func(_ context.Context, _ mcpoauth.Caller, _ json.RawMessage) (any, error) {
+		return nil, errors.New("SQLSTATE 42P01 secret_internal_table missing")
+	})
+
+	srv.RegisterTool(mcpoauth.Tool{
+		Name:        "rpc_error_tool",
+		Description: "Returns explicit JSON-RPC internal error",
+		IsQuery:     true,
+	}, func(_ context.Context, _ mcpoauth.Caller, _ json.RawMessage) (any, error) {
+		return nil, mcpoauth.NewRPCError(mcpoauth.ErrCodeInternal, "Upstream service unavailable")
+	})
+
+	srv.RegisterResource(mcpoauth.Resource{
+		URI:         "demo://readme",
+		Name:        "Readme",
+		Description: "Demo documentation",
+		MimeType:    "text/markdown",
+	}, func(_ context.Context, _ mcpoauth.Caller, uri string) ([]mcpoauth.ResourceContent, error) {
+		return []mcpoauth.ResourceContent{
+			{URI: uri, MimeType: "text/markdown", Text: "# DemoApp"},
+		}, nil
+	})
+}
+
+func doReq(t testing.TB, app http.Handler, method, target, contentType string, body []byte, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader *bytes.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	} else {
+		reader = bytes.NewReader(nil)
+	}
+	req := httptest.NewRequest(method, target, reader)
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	return rec
+}
+
+func postJSON(t testing.TB, app http.Handler, target string, payload any, headers map[string]string) (*httptest.ResponseRecorder, map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	rec := doReq(t, app, http.MethodPost, target, "application/json", raw, headers)
+	var out map[string]any
+	if rec.Body.Len() > 0 {
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	}
+	return rec, out
+}
+
+func postForm(t testing.TB, app http.Handler, target string, values url.Values, headers map[string]string) (*httptest.ResponseRecorder, map[string]any) {
+	t.Helper()
+	rec := doReq(t, app, http.MethodPost, target, "application/x-www-form-urlencoded", []byte(values.Encode()), headers)
+	var out map[string]any
+	if rec.Body.Len() > 0 {
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	}
+	return rec, out
+}
+
+func TestRedirectAllowlistBlocksAuthorityAndPathTraversalBypasses(t *testing.T) {
+	t.Parallel()
+
+	cfg := mcpoauth.DefaultConfig()
+
+	for _, allowed := range []string{
+		"https://claude.ai/api/mcp/auth_callback",
+		"https://chatgpt.com/connector/oauth/abc123",
+		"http://127.0.0.1:41234/callback",
+		"http://localhost:8080/cb",
+		"http://[::1]:9000/callback",
+	} {
+		if !cfg.IsRedirectAllowed(allowed) {
+			t.Errorf("expected %q to be allowed", allowed)
+		}
+	}
+
+	for _, blocked := range []string{
+		"http://localhost@evil.com/cb",
+		"http://localhost.evil.com/cb",
+		"http://127.0.0.1.evil.com/cb",
+		"https://claude.ai/api/mcp/auth_callbackEVIL",
+		"https://chatgpt.com/connector/oauth/../../evil",
+		"https://chatgpt.com/connector/oauth/%2e%2e/evil",
+		"https://claude.ai/api/mcp/auth_callback#frag",
+		"https://evil.example/cb",
+		"javascript:alert(1)",
+		"https:evil.com/cb",
+		"",
+	} {
+		if cfg.IsRedirectAllowed(blocked) {
+			t.Errorf("expected %q to be blocked", blocked)
+		}
+	}
+}
+
+func TestMetadataEndpointsAndOriginProtection(t *testing.T) {
+	t.Parallel()
+
+	srv := mcpoauth.New()
+	registerTestTools(srv)
+	app := newTestApp(t, srv, nil)
+
+	// Spoofed X-Forwarded-Host must NOT poison /llms.txt or discovery metadata.
+	rec := doReq(t, app, http.MethodGet, "/llms.txt", "", nil, map[string]string{
+		"X-Forwarded-Host":  "evil.attacker.com",
+		"X-Forwarded-Proto": "http",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/llms.txt status=%d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "https://api.example.test/api/mcp") {
+		t.Fatalf("/llms.txt missing canonical mcp URL: %s", rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "evil.attacker.com") {
+		t.Fatalf("/llms.txt poisoned by spoofed X-Forwarded-Host")
+	}
+
+	// Both /.well-known/oauth-authorization-server and /.well-known/openid-configuration work.
+	for _, path := range []string{
+		"/.well-known/oauth-authorization-server",
+		"/.well-known/openid-configuration",
+	} {
+		r := doReq(t, app, http.MethodGet, path, "", nil, nil)
+		if r.Code != http.StatusOK {
+			t.Fatalf("%s status=%d", path, r.Code)
+		}
+		var meta map[string]any
+		if err := json.Unmarshal(r.Body.Bytes(), &meta); err != nil {
+			t.Fatalf("%s invalid json: %v", path, err)
+		}
+		if meta["issuer"] != "https://api.example.test" ||
+			meta["token_endpoint"] != "https://api.example.test/oauth/token" ||
+			meta["registration_endpoint"] != "https://api.example.test/oauth/register" {
+			t.Fatalf("%s unexpected metadata: %v", path, meta)
+		}
+	}
+
+	// Both root and subpath protected resource metadata endpoints work.
+	for _, path := range []string{
+		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/api/mcp",
+	} {
+		r := doReq(t, app, http.MethodGet, path, "", nil, nil)
+		if r.Code != http.StatusOK {
+			t.Fatalf("%s status=%d", path, r.Code)
+		}
+		var meta map[string]any
+		if err := json.Unmarshal(r.Body.Bytes(), &meta); err != nil {
+			t.Fatalf("%s invalid json: %v", path, err)
+		}
+		if meta["resource"] != "https://api.example.test/api/mcp" {
+			t.Fatalf("%s unexpected resource: %v", path, meta)
+		}
+	}
+
+	// Unauthenticated POST /api/mcp returns 401 with WWW-Authenticate resource_metadata.
+	unauth, _ := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+	}, nil)
+	if unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", unauth.Code)
+	}
+	wwwAuth := unauth.Header().Get("WWW-Authenticate")
+	if !strings.Contains(wwwAuth, `resource_metadata="https://api.example.test/.well-known/oauth-protected-resource/api/mcp"`) {
+		t.Fatalf("unexpected WWW-Authenticate: %q", wwwAuth)
+	}
+
+	// GET /api/mcp returns 405 with Allow header; GET /mcp returns 404 hint.
+	getMCP := doReq(t, app, http.MethodGet, "/api/mcp", "", nil, nil)
+	if getMCP.Code != http.StatusMethodNotAllowed || getMCP.Header().Get("Allow") != "OPTIONS, POST" {
+		t.Fatalf("GET /api/mcp status=%d allow=%q", getMCP.Code, getMCP.Header().Get("Allow"))
+	}
+	hint := doReq(t, app, http.MethodGet, "/mcp", "", nil, nil)
+	if hint.Code != http.StatusNotFound || !strings.Contains(hint.Body.String(), "/api/mcp") {
+		t.Fatalf("GET /mcp status=%d body=%s", hint.Code, hint.Body.String())
+	}
+}
+
+func TestEndToEndPKCEOAuthRefreshRotationAndMCPProtocol(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	srv := mcpoauth.New(func(cfg *mcpoauth.Config) {
+		cfg.Now = clock
+	})
+	registerTestTools(srv)
+	app := newTestApp(t, srv, nil)
+
+	// 1. Dynamic client registration (public client with auth method "none").
+	regRec, regBody := postJSON(t, app, "/oauth/register", map[string]any{
+		"redirect_uris":              []string{"http://127.0.0.1:41234/cb"},
+		"token_endpoint_auth_method": "none",
+	}, nil)
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("register public client: status=%d body=%s", regRec.Code, regRec.Body.String())
+	}
+	clientID, _ := regBody["client_id"].(string)
+	if !strings.HasPrefix(clientID, "mcp_client_") || regBody["token_endpoint_auth_method"] != "none" {
+		t.Fatalf("unexpected registration response: %v", regBody)
+	}
+
+	// 2. RFC 7636 Appendix B PKCE S256 verifier & challenge.
+	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	challenge := mcpoauth.SHA256Base64URL(verifier)
+	if challenge != "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" {
+		t.Fatalf("unexpected PKCE S256 challenge: %s", challenge)
+	}
+
+	// GET /oauth/authorize renders HTML consent form with strict CSP headers.
+	authFormURL := "/oauth/authorize?response_type=code&code_challenge_method=S256" +
+		"&code_challenge=" + url.QueryEscape(challenge) +
+		"&client_id=" + url.QueryEscape(clientID) +
+		"&redirect_uri=" + url.QueryEscape("http://127.0.0.1:41234/cb") +
+		"&state=st_1&scope=demo:read"
+	formRec := doReq(t, app, http.MethodGet, authFormURL, "", nil, nil)
+	if formRec.Code != http.StatusOK || !strings.Contains(formRec.Body.String(), "Authorize DemoApp MCP") {
+		t.Fatalf("GET /oauth/authorize status=%d body=%s", formRec.Code, formRec.Body.String())
+	}
+	if formRec.Header().Get("X-Frame-Options") != "DENY" || formRec.Header().Get("Content-Security-Policy") == "" {
+		t.Fatalf("missing security headers on authorize form: %v", formRec.Header())
+	}
+
+	// Scope non-amplification: read-only key requesting write scope or "*" must fail with 400 invalid_scope!
+	for _, badScope := range []string{"demo:write", "*"} {
+		rec, body := postForm(t, app, "/oauth/authorize", url.Values{
+			"client_id":      {clientID},
+			"redirect_uri":   {"http://127.0.0.1:41234/cb"},
+			"code_challenge": {challenge},
+			"scope":          {badScope},
+			"api_key":        {"ro_key_123"},
+		}, nil)
+		if rec.Code != http.StatusBadRequest || body["error"] != "invalid_scope" {
+			t.Fatalf("scope %q should fail with 400 invalid_scope, got status=%d body=%v", badScope, rec.Code, body)
+		}
+	}
+
+	// Valid POST /oauth/authorize returns 303 See Other with code and state.
+	authRec, _ := postForm(t, app, "/oauth/authorize", url.Values{
+		"client_id":      {clientID},
+		"redirect_uri":   {"http://127.0.0.1:41234/cb"},
+		"code_challenge": {challenge},
+		"state":          {"st_1"},
+		"scope":          {"demo:read"},
+		"api_key":        {"ro_key_123"},
+	}, nil)
+	if authRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /oauth/authorize status=%d body=%s", authRec.Code, authRec.Body.String())
+	}
+	loc, err := url.Parse(authRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("invalid redirect Location: %v", err)
+	}
+	code := loc.Query().Get("code")
+	if !strings.HasPrefix(code, mcpoauth.AuthCodePrefix) || loc.Query().Get("state") != "st_1" {
+		t.Fatalf("unexpected authorize redirect: %s", loc.String())
+	}
+
+	// Token type separation: using auth code (or re-prefixed as mcp_at_) against /api/mcp must fail 401!
+	for _, badToken := range []string{
+		code,
+		mcpoauth.AccessTokenPrefix + strings.TrimPrefix(code, mcpoauth.AuthCodePrefix),
+	} {
+		r, _ := postJSON(t, app, "/api/mcp", map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+		}, map[string]string{"Authorization": "Bearer " + badToken})
+		if r.Code != http.StatusUnauthorized {
+			t.Fatalf("forged token %q should be 401, got %d", badToken, r.Code)
+		}
+	}
+
+	// Wrong PKCE verifier fails with 400 invalid_grant and does NOT burn the code.
+	badExch, badExchBody := postForm(t, app, "/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {clientID},
+		"code":          {code},
+		"redirect_uri":  {"http://127.0.0.1:41234/cb"},
+		"code_verifier": {"WRONG_VERIFIER_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
+	}, nil)
+	if badExch.Code != http.StatusBadRequest || badExchBody["error"] != "invalid_grant" {
+		t.Fatalf("wrong verifier: status=%d body=%v", badExch.Code, badExchBody)
+	}
+
+	// Valid PKCE exchange (via application/x-www-form-urlencoded) mints access_token + refresh_token.
+	tokRec, tokBody := postForm(t, app, "/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {clientID},
+		"code":          {code},
+		"redirect_uri":  {"http://127.0.0.1:41234/cb"},
+		"code_verifier": {verifier},
+	}, nil)
+	if tokRec.Code != http.StatusOK {
+		t.Fatalf("token exchange failed: status=%d body=%s", tokRec.Code, tokRec.Body.String())
+	}
+	accessToken, _ := tokBody["access_token"].(string)
+	refreshToken1, _ := tokBody["refresh_token"].(string)
+	if !strings.HasPrefix(accessToken, mcpoauth.AccessTokenPrefix) ||
+		!strings.HasPrefix(refreshToken1, mcpoauth.RefreshTokenPrefix) ||
+		tokBody["token_type"] != "Bearer" ||
+		tokBody["scope"] != "demo:read" {
+		t.Fatalf("unexpected token response: %v", tokBody)
+	}
+
+	// Replaying the consumed auth code must fail with 400 invalid_grant.
+	replayRec, replayBody := postForm(t, app, "/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {clientID},
+		"code":          {code},
+		"redirect_uri":  {"http://127.0.0.1:41234/cb"},
+		"code_verifier": {verifier},
+	}, nil)
+	if replayRec.Code != http.StatusBadRequest || replayBody["error"] != "invalid_grant" {
+		t.Fatalf("code replay: status=%d body=%v", replayRec.Code, replayBody)
+	}
+
+	authHeader := map[string]string{"Authorization": "Bearer " + accessToken}
+
+	// 3. Full MCP JSON-RPC 2.0 session flow: initialize -> notifications/initialized -> ping -> tools/list -> tools/call -> resources/list -> resources/read.
+	initRec, initBody := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+	}, authHeader)
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("initialize status=%d body=%s", initRec.Code, initRec.Body.String())
+	}
+	initResult := initBody["result"].(map[string]any)
+	if initResult["protocolVersion"] != mcpoauth.MCPProtocolVersion {
+		t.Fatalf("unexpected protocolVersion: %v", initResult)
+	}
+	serverInfo := initResult["serverInfo"].(map[string]any)
+	if serverInfo["name"] != "DemoApp" || serverInfo["version"] != "2.4.0" {
+		t.Fatalf("unexpected serverInfo: %v", serverInfo)
+	}
+
+	// Notification (no "id") -> 202 Accepted with empty body.
+	notifRec, _ := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0", "method": "notifications/initialized",
+	}, authHeader)
+	if notifRec.Code != http.StatusAccepted || notifRec.Body.Len() != 0 {
+		t.Fatalf("notification: status=%d body=%q", notifRec.Code, notifRec.Body.String())
+	}
+
+	// Ping -> 200 empty result object.
+	pingRec, pingBody := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": "p1", "method": "ping",
+	}, authHeader)
+	if pingRec.Code != http.StatusOK || pingBody["id"] != "p1" {
+		t.Fatalf("ping: status=%d body=%v", pingRec.Code, pingBody)
+	}
+
+	// tools/list returns all registered tools.
+	listRec, listBody := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/list",
+	}, authHeader)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("tools/list: status=%d", listRec.Code)
+	}
+	tools := listBody["result"].(map[string]any)["tools"].([]any)
+	if len(tools) != 4 {
+		t.Fatalf("tools/list count = %d, want 4", len(tools))
+	}
+
+	// tools/call on read tool succeeds.
+	callRec, callBody := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "list_items", "arguments": map[string]any{}},
+	}, authHeader)
+	if callRec.Code != http.StatusOK {
+		t.Fatalf("tools/call list_items: status=%d body=%v", callRec.Code, callBody)
+	}
+	content := callBody["result"].(map[string]any)["content"].([]any)
+	text := content[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, `"items":["a","b"]`) || !strings.Contains(text, `"user":"2"`) {
+		t.Fatalf("tools/call list_items unexpected text: %s", text)
+	}
+
+	// tools/call on mutating get_or_create_secret denied with insufficient_scope (despite get_ name!).
+	denyRec, denyBody := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "get_or_create_secret", "arguments": map[string]any{}},
+	}, authHeader)
+	if denyRec.Code != http.StatusOK {
+		t.Fatalf("tools/call denied status=%d", denyRec.Code)
+	}
+	denyRes := denyBody["result"].(map[string]any)
+	if denyRes["isError"] != true || !strings.Contains(denyRec.Body.String(), "insufficient_scope") {
+		t.Fatalf("expected insufficient_scope tool error, got: %v", denyBody)
+	}
+
+	// Internal tool errors are sanitized (never leak SQL table names).
+	failRec, _ := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "failing_tool", "arguments": map[string]any{}},
+	}, authHeader)
+	if failRec.Code != http.StatusOK || strings.Contains(failRec.Body.String(), "secret_internal_table") {
+		t.Fatalf("failing_tool leaked internal error: %s", failRec.Body.String())
+	}
+
+	// resources/list and resources/read.
+	resListRec, resListBody := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 6, "method": "resources/list",
+	}, authHeader)
+	if resListRec.Code != http.StatusOK || len(resListBody["result"].(map[string]any)["resources"].([]any)) != 1 {
+		t.Fatalf("resources/list: status=%d body=%v", resListRec.Code, resListBody)
+	}
+	resReadRec, _ := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 7, "method": "resources/read",
+		"params": map[string]any{"uri": "demo://readme"},
+	}, authHeader)
+	if resReadRec.Code != http.StatusOK || !strings.Contains(resReadRec.Body.String(), "# DemoApp") {
+		t.Fatalf("resources/read: status=%d body=%s", resReadRec.Code, resReadRec.Body.String())
+	}
+
+	// 4. Refresh token rotation (also testing JSON body on /oauth/token!).
+	rotRec, rotBody := postJSON(t, app, "/oauth/token", map[string]any{
+		"grant_type":    "refresh_token",
+		"client_id":     clientID,
+		"refresh_token": refreshToken1,
+	}, nil)
+	if rotRec.Code != http.StatusOK {
+		t.Fatalf("refresh rotation failed: status=%d body=%s", rotRec.Code, rotRec.Body.String())
+	}
+	accessToken2, _ := rotBody["access_token"].(string)
+	refreshToken2, _ := rotBody["refresh_token"].(string)
+	if accessToken2 == accessToken || refreshToken2 == refreshToken1 {
+		t.Fatalf("refresh token rotation did not issue fresh tokens")
+	}
+
+	// New access token works on MCP.
+	okRec, _ := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 8, "method": "ping",
+	}, map[string]string{"Authorization": "Bearer " + accessToken2})
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("rotated access token failed: status=%d", okRec.Code)
+	}
+
+	// Reusing old refreshToken1 triggers OAuth 2.1 reuse detection and revokes the entire family (including accessToken2 & refreshToken2)!
+	reuseRec, reuseBody := postJSON(t, app, "/oauth/token", map[string]any{
+		"grant_type":    "refresh_token",
+		"client_id":     clientID,
+		"refresh_token": refreshToken1,
+	}, nil)
+	if reuseRec.Code != http.StatusBadRequest || reuseBody["error"] != "invalid_grant" {
+		t.Fatalf("refresh reuse should return 400 invalid_grant, got status=%d body=%v", reuseRec.Code, reuseBody)
+	}
+
+	// Family revocation invalidated both accessToken2 and refreshToken2!
+	revokedMCP, _ := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 9, "method": "ping",
+	}, map[string]string{"Authorization": "Bearer " + accessToken2})
+	if revokedMCP.Code != http.StatusUnauthorized {
+		t.Fatalf("family-revoked accessToken2 should return 401, got %d", revokedMCP.Code)
+	}
+	revokedRT, _ := postJSON(t, app, "/oauth/token", map[string]any{
+		"grant_type":    "refresh_token",
+		"client_id":     clientID,
+		"refresh_token": refreshToken2,
+	}, nil)
+	if revokedRT.Code != http.StatusBadRequest {
+		t.Fatalf("family-revoked refreshToken2 should return 400, got %d", revokedRT.Code)
+	}
+}
+
+func TestConfidentialClientAuthAndJSONRPCErrorCodes(t *testing.T) {
+	t.Parallel()
+
+	srv := mcpoauth.New()
+	registerTestTools(srv)
+	app := newTestApp(t, srv, nil)
+
+	// Confidential client with client_secret_basic.
+	regRec, regBody := postJSON(t, app, "/oauth/register", map[string]any{
+		"redirect_uris":              []string{"http://127.0.0.1:41234/cb"},
+		"token_endpoint_auth_method": "client_secret_basic",
+	}, nil)
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("register confidential client: status=%d", regRec.Code)
+	}
+	clientID := regBody["client_id"].(string)
+	clientSecret := regBody["client_secret"].(string)
+
+	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	challenge := mcpoauth.SHA256Base64URL(verifier)
+	authRec, _ := postForm(t, app, "/oauth/authorize", url.Values{
+		"client_id":      {clientID},
+		"redirect_uri":   {"http://127.0.0.1:41234/cb"},
+		"code_challenge": {challenge},
+		"scope":          {"demo:read demo:write"},
+		"api_key":        {"rw_key_123"},
+	}, nil)
+	loc, _ := url.Parse(authRec.Header().Get("Location"))
+	code := loc.Query().Get("code")
+
+	// Missing Basic auth returns 401 invalid_client + WWW-Authenticate: Basic.
+	noBasic, noBasicBody := postForm(t, app, "/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {clientID},
+		"code":          {code},
+		"redirect_uri":  {"http://127.0.0.1:41234/cb"},
+		"code_verifier": {verifier},
+	}, nil)
+	if noBasic.Code != http.StatusUnauthorized || noBasicBody["error"] != "invalid_client" ||
+		!strings.Contains(noBasic.Header().Get("WWW-Authenticate"), "Basic") {
+		t.Fatalf("missing Basic auth: status=%d body=%v hdr=%v", noBasic.Code, noBasicBody, noBasic.Header())
+	}
+
+	// Valid Basic auth succeeds.
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte(clientID+":"+clientSecret))
+	okTok, _ := postForm(t, app, "/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {"http://127.0.0.1:41234/cb"},
+		"code_verifier": {verifier},
+	}, map[string]string{"Authorization": basic})
+	if okTok.Code != http.StatusOK {
+		t.Fatalf("confidential token exchange failed: status=%d body=%s", okTok.Code, okTok.Body.String())
+	}
+
+	// Verify all 5 JSON-RPC 2.0 error codes (-32700, -32600, -32601, -32602, -32603).
+	keyHeader := map[string]string{"x-api-key": "rw_key_123"}
+
+	// -32700 Parse error
+	rParse := doReq(t, app, http.MethodPost, "/api/mcp", "application/json", []byte("{not-json"), keyHeader)
+	if rParse.Code != http.StatusBadRequest || !strings.Contains(rParse.Body.String(), "-32700") {
+		t.Fatalf("expected -32700, got status=%d body=%s", rParse.Code, rParse.Body.String())
+	}
+
+	// -32600 Invalid Request
+	rInvalid, invalidBody := postJSON(t, app, "/api/mcp", map[string]any{"jsonrpc": "1.0", "id": 1, "method": "ping"}, keyHeader)
+	if rInvalid.Code != http.StatusBadRequest || invalidBody["error"].(map[string]any)["code"] != float64(mcpoauth.ErrCodeInvalidRequest) {
+		t.Fatalf("expected -32600, got status=%d body=%v", rInvalid.Code, invalidBody)
+	}
+
+	// -32601 Method not found
+	_, mnfBody := postJSON(t, app, "/api/mcp", map[string]any{"jsonrpc": "2.0", "id": 2, "method": "nope/method"}, keyHeader)
+	if mnfBody["error"].(map[string]any)["code"] != float64(mcpoauth.ErrCodeMethodNotFound) {
+		t.Fatalf("expected -32601, got %v", mnfBody)
+	}
+
+	// -32602 Invalid params (unknown tool)
+	_, ipBody := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{"name": "does_not_exist"},
+	}, keyHeader)
+	if ipBody["error"].(map[string]any)["code"] != float64(mcpoauth.ErrCodeInvalidParams) {
+		t.Fatalf("expected -32602, got %v", ipBody)
+	}
+
+	// -32603 Internal error
+	_, intBody := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+		"params": map[string]any{"name": "rpc_error_tool"},
+	}, keyHeader)
+	if intBody["error"].(map[string]any)["code"] != float64(mcpoauth.ErrCodeInternal) {
+		t.Fatalf("expected -32603, got %v", intBody)
+	}
+
+	// Empty-scope caller fails closed.
+	_, emptyBody := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+		"params": map[string]any{"name": "list_items"},
+	}, map[string]string{"Authorization": "Bearer empty_scope_key"})
+	if emptyBody["result"].(map[string]any)["isError"] != true {
+		t.Fatalf("empty_scope_key should fail closed, got %v", emptyBody)
+	}
+}
+
+func TestRawHandlerPreservesLaravelContext(t *testing.T) {
+	t.Parallel()
+
+	var verifierSawService, toolSawService bool
+	srv := mcpoauth.New()
+	srv.SetKeyVerifier(func(ctx context.Context, rawKey string) (*mcpoauth.Caller, error) {
+		if mcpoauth.From(ctx) != nil {
+			verifierSawService = true
+		}
+		if rawKey == "ctx_key_1" {
+			return &mcpoauth.Caller{UserID: "u-ctx", Scopes: []string{"demo:read"}}, nil
+		}
+		return nil, nil
+	})
+	srv.RegisterTool(mcpoauth.Tool{
+		Name:          "ctx_probe",
+		Description:   "Verifies Laravel app context is preserved in rawHandler",
+		RequiredScope: "demo:read",
+		InputSchema:   map[string]any{"type": "object"},
+	}, func(ctx context.Context, caller mcpoauth.Caller, args json.RawMessage) (any, error) {
+		if mcpoauth.From(ctx) != nil {
+			toolSawService = true
+		}
+		return map[string]string{"ok": caller.UserID}, nil
+	})
+	app := newTestApp(t, srv, nil)
+
+	rec, body := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "ctx_probe"},
+	}, map[string]string{"x-api-key": "ctx_key_1"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%v", rec.Code, body)
+	}
+	if !verifierSawService || !toolSawService {
+		t.Fatalf("expected Laravel services context preserved (verifier=%v, tool=%v)", verifierSawService, toolSawService)
+	}
+}
