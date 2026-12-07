@@ -649,19 +649,27 @@ func (s *Server) authenticateTokenClient(
 			return oauthError(http.StatusUnauthorized, "invalid_client")
 		}
 	case "client_secret_basic":
-		if !hasBasic || client.ClientSecretHash == "" {
+		if !hasBasic {
 			return oauthError(http.StatusUnauthorized, "invalid_client").
 				WithHeader("WWW-Authenticate", `Basic realm="mcp-oauth"`)
 		}
-		if !constantTimeEqual(HashToken("client-secret", basicSecret), client.ClientSecretHash) {
+		valid, err := s.verifyClientSecret(ctx, client, basicSecret)
+		if err != nil {
+			return web.Fail(err)
+		}
+		if !valid {
 			return oauthError(http.StatusUnauthorized, "invalid_client").
 				WithHeader("WWW-Authenticate", `Basic realm="mcp-oauth"`)
 		}
 	case "client_secret_post":
-		if bodyClientSecret == "" || client.ClientSecretHash == "" {
+		if bodyClientSecret == "" {
 			return oauthError(http.StatusUnauthorized, "invalid_client")
 		}
-		if !constantTimeEqual(HashToken("client-secret", bodyClientSecret), client.ClientSecretHash) {
+		valid, err := s.verifyClientSecret(ctx, client, bodyClientSecret)
+		if err != nil {
+			return web.Fail(err)
+		}
+		if !valid {
 			return oauthError(http.StatusUnauthorized, "invalid_client")
 		}
 	default:
@@ -669,6 +677,16 @@ func (s *Server) authenticateTokenClient(
 	}
 
 	return nil
+}
+
+func (s *Server) verifyClientSecret(ctx context.Context, client *Client, rawSecret string) (bool, error) {
+	if auth, ok := s.Store().(ClientSecretAuthenticator); ok {
+		return auth.VerifyClientSecret(ctx, client, rawSecret)
+	}
+	if client == nil || client.ClientSecretHash == "" {
+		return false, nil
+	}
+	return constantTimeEqual(HashToken("client-secret", rawSecret), client.ClientSecretHash), nil
 }
 
 func (s *Server) handleToken(r *web.Request) *web.Response {

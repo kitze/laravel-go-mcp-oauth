@@ -7,18 +7,26 @@ import (
 	"time"
 )
 
-// Store defines the persistence contract for OAuth 2.1 clients, authorization codes,
-// access tokens, and rotating refresh tokens.
-type Store interface {
+// ClientStore persists and resolves registered OAuth 2.1 clients.
+// MemoryStore implements ClientStore.
+type ClientStore interface {
 	SaveClient(ctx context.Context, client *Client) error
 	GetClient(ctx context.Context, clientID string, now time.Time) (*Client, error)
+}
 
+// AuthCodeStore persists and atomically consumes short-lived PKCE authorization codes.
+// MemoryStore implements AuthCodeStore.
+type AuthCodeStore interface {
 	SaveAuthCode(ctx context.Context, code *AuthCode) error
 	GetAuthCode(ctx context.Context, codeHash string) (*AuthCode, error)
 	// ConsumeAuthCode atomically deletes and returns an unexpired authorization code.
 	// Returns ErrNotFound if missing, expired, or already consumed.
 	ConsumeAuthCode(ctx context.Context, codeHash string, now time.Time) (*AuthCode, error)
+}
 
+// TokenStore persists, resolves, rotates, and revokes OAuth 2.1 access and refresh tokens.
+// MemoryStore implements TokenStore.
+type TokenStore interface {
 	SaveAccessToken(ctx context.Context, token *AccessToken) error
 	GetAccessToken(ctx context.Context, tokenHash string, now time.Time) (*AccessToken, error)
 
@@ -30,7 +38,107 @@ type Store interface {
 	ConsumeRefreshToken(ctx context.Context, tokenHash string, now time.Time) (*RefreshToken, error)
 
 	RevokeTokenFamily(ctx context.Context, familyID string) error
+}
+
+// ClientSecretAuthenticator is an optional interface a Store (or ClientStore)
+// may implement to customize confidential client secret verification (for example,
+// verifying BetterAuth SHA-256 base64url or custom secret hashes).
+type ClientSecretAuthenticator interface {
+	VerifyClientSecret(ctx context.Context, client *Client, rawSecret string) (bool, error)
+}
+
+// Store defines the persistence contract for OAuth 2.1 clients, authorization codes,
+// access tokens, and rotating refresh tokens.
+type Store interface {
+	ClientStore
+	AuthCodeStore
+	TokenStore
 	PruneExpired(ctx context.Context, now time.Time) (int64, error)
+}
+
+type prunableStore interface {
+	PruneExpired(ctx context.Context, now time.Time) (int64, error)
+}
+
+// CompositeStore combines separate ClientStore, TokenStore, and AuthCodeStore
+// implementations into a single Store. Any nil component falls back to an
+// internal MemoryStore.
+type CompositeStore struct {
+	ClientStore
+	AuthCodeStore
+	TokenStore
+	fallback *MemoryStore
+}
+
+// NewCompositeStore builds a Store from separate ClientStore, TokenStore, and
+// AuthCodeStore implementations. Any nil component uses a shared MemoryStore.
+func NewCompositeStore(clients ClientStore, tokens TokenStore, codes AuthCodeStore) *CompositeStore {
+	var fallback *MemoryStore
+	ensureFallback := func() *MemoryStore {
+		if fallback == nil {
+			fallback = NewMemoryStore()
+		}
+		return fallback
+	}
+	if clients == nil {
+		clients = ensureFallback()
+	}
+	if tokens == nil {
+		tokens = ensureFallback()
+	}
+	if codes == nil {
+		codes = ensureFallback()
+	}
+	return &CompositeStore{
+		ClientStore:   clients,
+		AuthCodeStore: codes,
+		TokenStore:    tokens,
+		fallback:      fallback,
+	}
+}
+
+// VerifyClientSecret delegates to the underlying ClientStore when it implements
+// ClientSecretAuthenticator, otherwise checks HashToken("client-secret", rawSecret).
+func (c *CompositeStore) VerifyClientSecret(ctx context.Context, client *Client, rawSecret string) (bool, error) {
+	if auth, ok := c.ClientStore.(ClientSecretAuthenticator); ok {
+		return auth.VerifyClientSecret(ctx, client, rawSecret)
+	}
+	if client == nil || client.ClientSecretHash == "" {
+		return false, nil
+	}
+	return constantTimeEqual(HashToken("client-secret", rawSecret), client.ClientSecretHash), nil
+}
+
+// PruneExpired prunes any underlying sub-stores that implement PruneExpired.
+func (c *CompositeStore) PruneExpired(ctx context.Context, now time.Time) (int64, error) {
+	var total int64
+	var prunedFallback bool
+	pruneSub := func(sub any) error {
+		if c.fallback != nil && sub == any(c.fallback) {
+			if prunedFallback {
+				return nil
+			}
+			prunedFallback = true
+		}
+		if p, ok := sub.(prunableStore); ok {
+			n, err := p.PruneExpired(ctx, now)
+			if err != nil {
+				return err
+			}
+			total += n
+		}
+		return nil
+	}
+	if err := pruneSub(c.ClientStore); err != nil {
+		return total, err
+	}
+	if err := pruneSub(c.AuthCodeStore); err != nil {
+		return total, err
+	}
+	if err := pruneSub(c.TokenStore); err != nil {
+		return total, err
+	}
+	return total, nil
 }
 
 const defaultMemoryPruneThreshold = 256

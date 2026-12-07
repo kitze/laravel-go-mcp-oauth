@@ -22,13 +22,14 @@ import (
 type Server struct {
 	configure []func(*Config)
 
-	mu        sync.RWMutex
-	cfg       Config
-	appURL    string
-	store     Store
-	verifier  KeyVerifier
-	tools     []*registeredTool
-	resources []*registeredResource
+	mu            sync.RWMutex
+	cfg           Config
+	appURL        string
+	store         Store
+	verifier      KeyVerifier
+	tokenVerifier TokenVerifier
+	tools         []*registeredTool
+	resources     []*registeredResource
 }
 
 // New creates a new mcpoauth Server and laravel.Package.
@@ -56,6 +57,9 @@ func (s *Server) applyConfig(base Config, appURL string) {
 	} else if s.store == nil {
 		s.store = NewMemoryStore()
 	}
+	if cfg.TokenVerifier != nil {
+		s.tokenVerifier = cfg.TokenVerifier
+	}
 	s.cfg = cfg
 	s.appURL = appURL
 }
@@ -79,7 +83,9 @@ func (s *Server) Register(app *laravel.Registrar) error {
 	protectedSubpath := "/.well-known/oauth-protected-resource" + mcpPath
 
 	app.Bare(func(route *routing.Router, _ *config.Config) {
-		route.Get("/llms.txt", s.handleLLMsTxt).Name("mcpoauth.llms")
+		if !cfg.DisableLlmsTxt {
+			route.Get("/llms.txt", s.handleLLMsTxt).Name("mcpoauth.llms")
+		}
 		if mcpPath != "/mcp" {
 			route.Get("/mcp", s.handleMCPHint).Name("mcpoauth.mcp.hint")
 		}
@@ -181,6 +187,14 @@ func (s *Server) SetKeyVerifier(verifier KeyVerifier) {
 	s.verifier = verifier
 }
 
+// SetTokenVerifier installs an optional verifier for non-mcpoauth Bearer tokens
+// (for example, BetterAuth OAuth 2.1 access tokens via NewBetterAuthTokenVerifier).
+func (s *Server) SetTokenVerifier(verifier TokenVerifier) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tokenVerifier = verifier
+}
+
 func (s *Server) verifyAPIKey(ctx context.Context, rawKey string) (*Caller, error) {
 	s.mu.RLock()
 	verifier := s.verifier
@@ -189,6 +203,16 @@ func (s *Server) verifyAPIKey(ctx context.Context, rawKey string) (*Caller, erro
 		return nil, nil
 	}
 	return verifier(ctx, rawKey)
+}
+
+func (s *Server) verifyBearerToken(ctx context.Context, rawToken, origin string) (*Caller, error) {
+	s.mu.RLock()
+	verifier := s.tokenVerifier
+	s.mu.RUnlock()
+	if verifier == nil {
+		return nil, nil
+	}
+	return verifier(ctx, rawToken, origin)
 }
 
 // RegisterTool registers (or replaces by name) an MCP tool and its handler.

@@ -178,6 +178,10 @@ type registeredResource struct {
 // KeyVerifier verifies a raw API key and returns the associated Caller (or nil, nil if invalid).
 type KeyVerifier func(ctx context.Context, rawKey string) (*Caller, error)
 
+// TokenVerifier verifies a non-mcpoauth Bearer access token (such as a BetterAuth
+// OAuth 2.1 access token) and returns the associated Caller (or nil, nil if unrecognized).
+type TokenVerifier func(ctx context.Context, rawToken, origin string) (*Caller, error)
+
 // Client represents a dynamically registered OAuth 2.1 client.
 type Client struct {
 	ClientID                string    `json:"client_id"`

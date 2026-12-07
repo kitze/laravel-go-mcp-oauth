@@ -67,6 +67,16 @@ type Config struct {
 	AllowLoopbackRedirects   bool
 	AllowedRedirectPrefixes  []string
 
+	// DisableLlmsTxt prevents Register from auto-mounting GET /llms.txt so apps
+	// serving their own custom /llms.txt route do not collide.
+	DisableLlmsTxt bool
+
+	// AllowUnauthenticatedDiscovery lets MCP clients (such as ChatGPT and Claude)
+	// invoke initialize, notifications/*, ping, tools/list, and resources/list
+	// without a bearer token, challenging only on tools/call and resources/read
+	// with both an HTTP WWW-Authenticate header and JSON-RPC _meta["mcp/www_authenticate"].
+	AllowUnauthenticatedDiscovery bool
+
 	// IssueRefreshTokens controls whether /oauth/token mints rotating refresh tokens.
 	// Enabled by default.
 	IssueRefreshTokens bool
@@ -74,6 +84,11 @@ type Config struct {
 	// Store persists OAuth clients, codes, access tokens, and refresh tokens.
 	// Defaults to an in-memory thread-safe store.
 	Store Store
+
+	// TokenVerifier optionally verifies non-mcpoauth Bearer tokens (for example,
+	// BetterAuth OAuth 2.1 access tokens via NewBetterAuthTokenVerifier) before
+	// falling back to raw API key verification.
+	TokenVerifier TokenVerifier
 
 	// KeyLookup optionally re-verifies an API key by Caller.APIKeyID instead of
 	// persisting the raw API key inside OAuth code/token records.
@@ -136,6 +151,8 @@ func configFromEnv(env *config.Env) Config {
 
 	cfg.AllowDynamicRegistration = env.Bool("MCP_ALLOW_DYNAMIC_REGISTRATION", true)
 	cfg.AllowLoopbackRedirects = env.Bool("MCP_ALLOW_LOOPBACK_REDIRECTS", true)
+	cfg.DisableLlmsTxt = env.Bool("MCP_DISABLE_LLMS_TXT", false)
+	cfg.AllowUnauthenticatedDiscovery = env.Bool("MCP_ALLOW_UNAUTHENTICATED_DISCOVERY", false)
 	cfg.IssueRefreshTokens = env.Bool("MCP_ISSUE_REFRESH_TOKENS", true)
 
 	if raw := env.String("MCP_ALLOWED_REDIRECT_PREFIXES", ""); raw != "" {

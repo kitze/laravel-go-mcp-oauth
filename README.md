@@ -220,7 +220,9 @@ go get github.com/kitze/laravel-go-mcp-oauth
 - Spec-compliant OAuth 2.1 authorization server with `/.well-known/*` discovery metadata and Dynamic Client Registration (`/oauth/register`).
 - PKCE S256 `/oauth/authorize` and `/oauth/token` endpoints with refresh-token rotation and reuse revocation.
 - JSON-RPC 2.0 Streamable HTTP `POST /api/mcp` server with typed tool and resource registration.
-- Built-in `/llms.txt` route so Claude, Cursor, and autonomous agents can discover and connect immediately.
+- Optional unauthenticated discovery mode (`AllowUnauthenticatedDiscovery`) so ChatGPT/Claude MCP clients can call `initialize`, `notifications/initialized`, `ping`, and `tools/list` before authenticating, challenging on `tools/call` via both HTTP `WWW-Authenticate` and JSON-RPC `_meta["mcp/www_authenticate"]`.
+- Built-in `/llms.txt` route with opt-out via `DisableLlmsTxt` (or `MCP_DISABLE_LLMS_TXT=true`) for apps serving a custom `/llms.txt`.
+- First-class BetterAuth OAuth 2.1 adapters (`NewBetterAuthStore`, `NewBetterAuthTokenVerifier`, `BetterAuthClientAdapter`, `BetterAuthTokenAdapter`, `CompositeStore`) for plugging BetterAuth's `oauthApplication`, `oauthAccessToken`, and `oauthConsent` tables directly into `laravel-go-mcp-oauth`.
 
 ## Quick Start
 
@@ -237,13 +239,54 @@ import (
 func Options() laravel.Options {
 	return laravel.Options{
 		Packages: []laravel.Package{
-			mcpoauth.New(),
+			mcpoauth.New(func(cfg *mcpoauth.Config) {
+				// Optional v0.2.0 controls:
+				// cfg.DisableLlmsTxt = true                // bring your own /llms.txt
+				// cfg.AllowUnauthenticatedDiscovery = true // challenge only on tools/call & resources/read
+			}),
 		},
 	}
 }
 
 // Retrieve inside any handler or boot hook:
 // srv := mcpoauth.From(r)
+```
+
+## What's New in v0.2.0
+
+### Opt out of auto-mounted `/llms.txt`
+
+Set `Config.DisableLlmsTxt = true` (or `MCP_DISABLE_LLMS_TXT=true`) when your application mounts its own `/llms.txt` route. `srv.RenderLLMsTxt(origin)` remains available programmatically.
+
+### Unauthenticated Discovery Mode (ChatGPT / Claude MCP)
+
+Set `Config.AllowUnauthenticatedDiscovery = true` (or `MCP_ALLOW_UNAUTHENTICATED_DISCOVERY=true`) to let MCP clients perform `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `resources/list` without a bearer token. Calls to `tools/call` (and `resources/read`) without a valid token or scope return both an HTTP `WWW-Authenticate` header and JSON-RPC `_meta["mcp/www_authenticate"]` challenge pointing to `/.well-known/oauth-protected-resource<mcpPath>`.
+
+### BetterAuth OAuth 2.1 Adapters
+
+Apps using BetterAuth's `oauthApplication`, `oauthAccessToken`, and `oauthConsent` tables can plug directly into `laravel-go-mcp-oauth`:
+
+```go
+// 1. Verify BetterAuth-issued Bearer tokens directly on /api/mcp:
+srv.SetTokenVerifier(mcpoauth.NewBetterAuthTokenVerifier(mcpoauth.BetterAuthVerifierConfig{
+	Tokens:     baTokenRepo,   // BetterAuthAccessTokenReader
+	Clients:    baClientRepo,  // optional BetterAuthClientReader (rejects disabled clients)
+	Consents:   baConsentRepo, // optional BetterAuthConsentReader (enforces & narrows scopes)
+	UserLoader: loadUser,      // optional BetterAuthUserLoader (ban checks, IsPro/IsAdmin)
+}))
+
+// 2. Or back mcpoauth's full OAuth 2.1 server with BetterAuth tables:
+baStore := mcpoauth.NewBetterAuthStore(mcpoauth.BetterAuthStoreConfig{
+	Clients:              baClientRepo,  // BetterAuthClientStore
+	Tokens:               baTokenRepo,   // BetterAuthTokenStore
+	Consents:             baConsentRepo, // optional BetterAuthConsentStore
+	RecordConsentOnGrant: true,
+	UserLoader:           loadUser,
+})
+srv := mcpoauth.New(func(cfg *mcpoauth.Config) {
+	cfg.Store = baStore
+	cfg.TokenVerifier = baStore.TokenVerifier()
+})
 ```
 
 ## Verification
