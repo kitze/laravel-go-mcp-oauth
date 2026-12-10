@@ -94,6 +94,11 @@ type Config struct {
 	// persisting the raw API key inside OAuth code/token records.
 	KeyLookup func(ctx context.Context, apiKeyID string) (*Caller, error)
 
+	// EncryptionKey is used to derive an AES-256-GCM key for sealing persisted
+	// API keys at rest when KeyLookup is not configured. Falls back to
+	// MCP_ENCRYPTION_KEY and Laravel's APP_KEY.
+	EncryptionKey string
+
 	// Now returns the current time. Defaults to time.Now().UTC().
 	Now func() time.Time
 }
@@ -154,6 +159,10 @@ func configFromEnv(env *config.Env) Config {
 	cfg.DisableLlmsTxt = env.Bool("MCP_DISABLE_LLMS_TXT", false)
 	cfg.AllowUnauthenticatedDiscovery = env.Bool("MCP_ALLOW_UNAUTHENTICATED_DISCOVERY", false)
 	cfg.IssueRefreshTokens = env.Bool("MCP_ISSUE_REFRESH_TOKENS", true)
+	cfg.EncryptionKey = env.String("MCP_ENCRYPTION_KEY", "")
+	if cfg.EncryptionKey == "" {
+		cfg.EncryptionKey = env.String("APP_KEY", "")
+	}
 
 	if raw := env.String("MCP_ALLOWED_REDIRECT_PREFIXES", ""); raw != "" {
 		for part := range strings.SplitSeq(raw, ",") {
@@ -330,12 +339,12 @@ func (c Config) IsRedirectAllowed(rawURI string) bool {
 			return false
 		}
 	}
-	if strings.Contains(trimmed, "#") {
+	if strings.Contains(trimmed, "#") || strings.Contains(trimmed, "\\") {
 		return false
 	}
 
 	cand, err := url.Parse(trimmed)
-	if err != nil || cand.Opaque != "" || cand.User != nil || cand.Fragment != "" || cand.Host == "" {
+	if err != nil || cand.Opaque != "" || cand.User != nil || cand.Fragment != "" || cand.RawFragment != "" || cand.Host == "" || strings.Contains(cand.Host, "@") {
 		return false
 	}
 	if hasPathTraversal(cand) {
@@ -355,7 +364,7 @@ func (c Config) IsRedirectAllowed(rawURI string) bool {
 
 	for _, ruleRaw := range c.EffectiveHTTPSRedirectRules() {
 		rule, err := url.Parse(ruleRaw)
-		if err != nil || !strings.EqualFold(rule.Scheme, "https") || rule.Host == "" {
+		if err != nil || !strings.EqualFold(rule.Scheme, "https") || rule.Host == "" || rule.User != nil || rule.Fragment != "" {
 			continue
 		}
 		if strings.EqualFold(candHost, rule.Hostname()) &&

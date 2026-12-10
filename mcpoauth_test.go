@@ -344,11 +344,12 @@ func TestEndToEndPKCEOAuthRefreshRotationAndMCPProtocol(t *testing.T) {
 	// Scope non-amplification: read-only key requesting write scope or "*" must fail with 400 invalid_scope!
 	for _, badScope := range []string{"demo:write", "*"} {
 		rec, body := postForm(t, app, "/oauth/authorize", url.Values{
-			"client_id":      {clientID},
-			"redirect_uri":   {"http://127.0.0.1:41234/cb"},
-			"code_challenge": {challenge},
-			"scope":          {badScope},
-			"api_key":        {"ro_key_123"},
+			"client_id":             {clientID},
+			"redirect_uri":          {"http://127.0.0.1:41234/cb"},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+			"scope":                 {badScope},
+			"api_key":               {"ro_key_123"},
 		}, nil)
 		if rec.Code != http.StatusBadRequest || body["error"] != "invalid_scope" {
 			t.Fatalf("scope %q should fail with 400 invalid_scope, got status=%d body=%v", badScope, rec.Code, body)
@@ -357,12 +358,13 @@ func TestEndToEndPKCEOAuthRefreshRotationAndMCPProtocol(t *testing.T) {
 
 	// Valid POST /oauth/authorize returns 303 See Other with code and state.
 	authRec, _ := postForm(t, app, "/oauth/authorize", url.Values{
-		"client_id":      {clientID},
-		"redirect_uri":   {"http://127.0.0.1:41234/cb"},
-		"code_challenge": {challenge},
-		"state":          {"st_1"},
-		"scope":          {"demo:read"},
-		"api_key":        {"ro_key_123"},
+		"client_id":             {clientID},
+		"redirect_uri":          {"http://127.0.0.1:41234/cb"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"state":                 {"st_1"},
+		"scope":                 {"demo:read"},
+		"api_key":               {"ro_key_123"},
 	}, nil)
 	if authRec.Code != http.StatusSeeOther {
 		t.Fatalf("POST /oauth/authorize status=%d body=%s", authRec.Code, authRec.Body.String())
@@ -607,11 +609,12 @@ func TestConfidentialClientAuthAndJSONRPCErrorCodes(t *testing.T) {
 	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 	challenge := mcpoauth.SHA256Base64URL(verifier)
 	authRec, _ := postForm(t, app, "/oauth/authorize", url.Values{
-		"client_id":      {clientID},
-		"redirect_uri":   {"http://127.0.0.1:41234/cb"},
-		"code_challenge": {challenge},
-		"scope":          {"demo:read demo:write"},
-		"api_key":        {"rw_key_123"},
+		"client_id":             {clientID},
+		"redirect_uri":          {"http://127.0.0.1:41234/cb"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"scope":                 {"demo:read demo:write"},
+		"api_key":               {"rw_key_123"},
 	}, nil)
 	loc, _ := url.Parse(authRec.Header().Get("Location"))
 	code := loc.Query().Get("code")
@@ -836,11 +839,12 @@ func TestMCPOAuthHardeningFixes(t *testing.T) {
 	// 4. Loopback redirect URI accepts dynamic ephemeral port (RFC 8252 §7.3) and omits raw APIKey when KeyLookup is set.
 	dynamicCB := "http://127.0.0.1:54321/cb"
 	authRec, _ := postForm(t, app, "/oauth/authorize", url.Values{
-		"client_id":      {clientID},
-		"redirect_uri":   {dynamicCB},
-		"code_challenge": {challenge},
-		"scope":          {"demo:read"},
-		"api_key":        {"raw_secret_key_1"},
+		"client_id":             {clientID},
+		"redirect_uri":          {dynamicCB},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"scope":                 {"demo:read"},
+		"api_key":               {"raw_secret_key_1"},
 	}, nil)
 	if authRec.Code != http.StatusSeeOther {
 		t.Fatalf("dynamic loopback authorize status=%d body=%s", authRec.Code, authRec.Body.String())
@@ -993,5 +997,276 @@ func TestMCPOAuthHardeningFixes(t *testing.T) {
 	// First registered live client must still exist!
 	if _, err := capStore.GetClient(context.Background(), "c-0", clock()); err != nil {
 		t.Fatalf("live client c-0 was evicted: %v", err)
+	}
+}
+
+func TestCanonicalOriginFailsClosedWithoutConfig(t *testing.T) {
+	t.Parallel()
+
+	srv := mcpoauth.New()
+	registerTestTools(srv)
+	app := newTestApp(t, srv, map[string]string{
+		"APP_URL":      "",
+		"MCP_BASE_URL": "",
+	})
+
+	if _, err := srv.CanonicalOrigin(nil); !errors.Is(err, mcpoauth.ErrMissingCanonicalOrigin) {
+		t.Fatalf("expected ErrMissingCanonicalOrigin, got %v", err)
+	}
+
+	hostileHeaders := map[string]string{
+		"Host":              "evil.attacker.test",
+		"X-Forwarded-Host":  "evil.attacker.test",
+		"X-Forwarded-Proto": "https",
+	}
+	for _, endpoint := range []string{
+		"/.well-known/oauth-authorization-server",
+		"/.well-known/oauth-protected-resource",
+		"/llms.txt",
+	} {
+		rec := doReq(t, app, http.MethodGet, endpoint, "", nil, hostileHeaders)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("GET %s without BaseURL/APP_URL = %d, want 500 (body=%s)", endpoint, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "evil.attacker.test") {
+			t.Fatalf("GET %s reflected untrusted host: %s", endpoint, rec.Body.String())
+		}
+	}
+
+	mcpRec, _ := postJSON(t, app, "/api/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "ping",
+	}, hostileHeaders)
+	if mcpRec.Code != http.StatusInternalServerError {
+		t.Fatalf("POST /api/mcp without BaseURL/APP_URL = %d, want 500", mcpRec.Code)
+	}
+}
+
+func TestAPIKeySealedAtRestWithAESGCMAndDecryptedOnExchange(t *testing.T) {
+	t.Parallel()
+
+	srv := mcpoauth.New()
+	registerTestTools(srv)
+	app := newTestApp(t, srv, nil)
+
+	regRec, regBody := postJSON(t, app, "/oauth/register", map[string]any{
+		"redirect_uris":              []string{"http://127.0.0.1:41234/cb"},
+		"token_endpoint_auth_method": "none",
+	}, nil)
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("register: status=%d", regRec.Code)
+	}
+	clientID := regBody["client_id"].(string)
+
+	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	challenge := mcpoauth.SHA256Base64URL(verifier)
+	authRec, _ := postForm(t, app, "/oauth/authorize", url.Values{
+		"client_id":             {clientID},
+		"redirect_uri":          {"http://127.0.0.1:41234/cb"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"scope":                 {"demo:read"},
+		"api_key":               {"ro_key_123"},
+	}, nil)
+	if authRec.Code != http.StatusSeeOther {
+		t.Fatalf("authorize: status=%d body=%s", authRec.Code, authRec.Body.String())
+	}
+	loc, _ := url.Parse(authRec.Header().Get("Location"))
+	code := loc.Query().Get("code")
+
+	// Stored AuthCode must hold AES-256-GCM ciphertext, never plaintext APIKey.
+	storedCode, err := srv.Store().GetAuthCode(context.Background(), mcpoauth.HashToken("auth-code", code))
+	if err != nil {
+		t.Fatalf("GetAuthCode: %v", err)
+	}
+	if storedCode.APIKey == "" || storedCode.APIKey == "ro_key_123" || strings.Contains(storedCode.APIKey, "ro_key_123") {
+		t.Fatalf("AuthCode.APIKey must be sealed at rest, got %q", storedCode.APIKey)
+	}
+	if !strings.HasPrefix(storedCode.APIKey, "enc:v1:") {
+		t.Fatalf("AuthCode.APIKey missing enc:v1: prefix: %q", storedCode.APIKey)
+	}
+
+	// Exchange decrypts the sealed API key and re-seals freshly for access and refresh tokens.
+	tokRec, tokBody := postForm(t, app, "/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {clientID},
+		"code":          {code},
+		"redirect_uri":  {"http://127.0.0.1:41234/cb"},
+		"code_verifier": {verifier},
+	}, nil)
+	if tokRec.Code != http.StatusOK {
+		t.Fatalf("exchange failed: status=%d body=%s", tokRec.Code, tokRec.Body.String())
+	}
+	accessTok := tokBody["access_token"].(string)
+	refreshTok := tokBody["refresh_token"].(string)
+
+	storedAT, err := srv.Store().GetAccessToken(context.Background(), mcpoauth.HashToken("access-token", accessTok), time.Now().UTC())
+	if err != nil {
+		t.Fatalf("GetAccessToken: %v", err)
+	}
+	if !strings.HasPrefix(storedAT.APIKey, "enc:v1:") || strings.Contains(storedAT.APIKey, "ro_key_123") || storedAT.APIKey == storedCode.APIKey {
+		t.Fatalf("AccessToken.APIKey must be freshly sealed with unique nonce, got %q", storedAT.APIKey)
+	}
+
+	storedRT, err := srv.Store().GetRefreshToken(context.Background(), mcpoauth.HashToken("refresh-token", refreshTok))
+	if err != nil {
+		t.Fatalf("GetRefreshToken: %v", err)
+	}
+	if !strings.HasPrefix(storedRT.APIKey, "enc:v1:") || strings.Contains(storedRT.APIKey, "ro_key_123") || storedRT.APIKey == storedAT.APIKey {
+		t.Fatalf("RefreshToken.APIKey must be freshly sealed with unique nonce, got %q", storedRT.APIKey)
+	}
+
+	// Tampered ciphertext in Store fails closed on token exchange.
+	badCode, _, err := srv.IssueAuthCode(context.Background(), mcpoauth.IssueCodeInput{
+		ClientID:      clientID,
+		RedirectURI:   "http://127.0.0.1:41234/cb",
+		CodeChallenge: challenge,
+		Scope:         "demo:read",
+		Caller:        mcpoauth.Caller{UserID: "2", Scopes: []string{"demo:read"}},
+		APIKey:        "ro_key_123",
+	})
+	if err != nil {
+		t.Fatalf("IssueAuthCode: %v", err)
+	}
+	tampered, err := srv.Store().GetAuthCode(context.Background(), mcpoauth.HashToken("auth-code", badCode))
+	if err != nil {
+		t.Fatalf("GetAuthCode tampered: %v", err)
+	}
+	tampered.APIKey = "enc:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	if err := srv.Store().SaveAuthCode(context.Background(), tampered); err != nil {
+		t.Fatalf("SaveAuthCode tampered: %v", err)
+	}
+	tamperedRec, _ := postForm(t, app, "/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {clientID},
+		"code":          {badCode},
+		"redirect_uri":  {"http://127.0.0.1:41234/cb"},
+		"code_verifier": {verifier},
+	}, nil)
+	if tamperedRec.Code != http.StatusInternalServerError {
+		t.Fatalf("tampered sealed APIKey must fail closed with 500, got %d", tamperedRec.Code)
+	}
+
+	// Standalone Server without EncryptionKey/APP_KEY fails closed when sealing non-empty APIKey.
+	unkeyed := mcpoauth.New(func(cfg *mcpoauth.Config) {
+		cfg.BaseURL = "https://api.example.test"
+	})
+	_ = unkeyed.Store().SaveClient(context.Background(), &mcpoauth.Client{
+		ClientID:                "c1",
+		RedirectURIs:            []string{"http://127.0.0.1:41234/cb"},
+		TokenEndpointAuthMethod: "none",
+		ExpiresAt:               time.Now().Add(time.Hour),
+	})
+	if _, _, err := unkeyed.IssueAuthCode(context.Background(), mcpoauth.IssueCodeInput{
+		ClientID:      "c1",
+		RedirectURI:   "http://127.0.0.1:41234/cb",
+		CodeChallenge: challenge,
+		Scope:         mcpoauth.DefaultReadScope,
+		Caller:        mcpoauth.Caller{UserID: "u1", Scopes: []string{mcpoauth.DefaultReadScope}},
+		APIKey:        "raw_secret_without_enc_key",
+	}); !errors.Is(err, mcpoauth.ErrMissingEncryptionKey) {
+		t.Fatalf("expected ErrMissingEncryptionKey without key, got %v", err)
+	}
+}
+
+func TestRedirectValidationAndPostAuthorizeS256Enforcement(t *testing.T) {
+	t.Parallel()
+
+	cfg := mcpoauth.DefaultConfig()
+	for _, bad := range []string{
+		"https://claude.ai/api/mcp/auth_callback#fragment",
+		"http://127.0.0.1:8080/cb#frag",
+		"https://user:pass@claude.ai/api/mcp/auth_callback",
+		"https://@claude.ai/api/mcp/auth_callback",
+		"javascript:alert(1)",
+		"JAVASCRIPT:alert(1)",
+		"data:text/html,<script>alert(1)</script>",
+		"http://example.com/cb",
+		"http://192.168.1.10/cb",
+		"http://0.0.0.0:8080/cb",
+		`https://claude.ai\api/mcp/auth_callback`,
+	} {
+		if cfg.IsRedirectAllowed(bad) {
+			t.Errorf("IsRedirectAllowed(%q) = true, want false", bad)
+		}
+		if _, err := mcpoauth.BuildAuthorizeRedirect(bad, "code_1", "st_1"); !errors.Is(err, mcpoauth.ErrInvalidRedirectURI) {
+			t.Errorf("BuildAuthorizeRedirect(%q) err = %v, want ErrInvalidRedirectURI", bad, err)
+		}
+	}
+
+	srv := mcpoauth.New()
+	registerTestTools(srv)
+	app := newTestApp(t, srv, nil)
+
+	regRec, regBody := postJSON(t, app, "/oauth/register", map[string]any{
+		"redirect_uris":              []string{"http://127.0.0.1:41234/cb"},
+		"token_endpoint_auth_method": "none",
+	}, nil)
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("register: status=%d", regRec.Code)
+	}
+	clientID := regBody["client_id"].(string)
+
+	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	challenge := mcpoauth.SHA256Base64URL(verifier)
+
+	// GET consent form embeds hidden code_challenge_method=S256.
+	formRec := doReq(t, app, http.MethodGet,
+		"/oauth/authorize?response_type=code&code_challenge_method=S256&code_challenge="+url.QueryEscape(challenge)+
+			"&client_id="+url.QueryEscape(clientID)+"&redirect_uri="+url.QueryEscape("http://127.0.0.1:41234/cb"),
+		"", nil, nil)
+	if formRec.Code != http.StatusOK || !strings.Contains(formRec.Body.String(), `name="code_challenge_method" value="S256"`) {
+		t.Fatalf("GET /oauth/authorize missing hidden code_challenge_method=S256 input: status=%d", formRec.Code)
+	}
+
+	// POST /oauth/authorize rejects missing code_challenge_method, plain method, and invalid response_type.
+	for _, tc := range []struct {
+		name   string
+		values url.Values
+	}{
+		{
+			name: "missing_method",
+			values: url.Values{
+				"client_id":      {clientID},
+				"redirect_uri":   {"http://127.0.0.1:41234/cb"},
+				"code_challenge": {challenge},
+				"api_key":        {"ro_key_123"},
+			},
+		},
+		{
+			name: "plain_method",
+			values: url.Values{
+				"client_id":             {clientID},
+				"redirect_uri":          {"http://127.0.0.1:41234/cb"},
+				"code_challenge":        {challenge},
+				"code_challenge_method": {"plain"},
+				"api_key":               {"ro_key_123"},
+			},
+		},
+		{
+			name: "lowercase_s256",
+			values: url.Values{
+				"client_id":             {clientID},
+				"redirect_uri":          {"http://127.0.0.1:41234/cb"},
+				"code_challenge":        {challenge},
+				"code_challenge_method": {"s256"},
+				"api_key":               {"ro_key_123"},
+			},
+		},
+		{
+			name: "wrong_response_type",
+			values: url.Values{
+				"client_id":             {clientID},
+				"redirect_uri":          {"http://127.0.0.1:41234/cb"},
+				"code_challenge":        {challenge},
+				"code_challenge_method": {"S256"},
+				"response_type":         {"token"},
+				"api_key":               {"ro_key_123"},
+			},
+		},
+	} {
+		rec, _ := postForm(t, app, "/oauth/authorize", tc.values, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST /oauth/authorize (%s) = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
 	}
 }

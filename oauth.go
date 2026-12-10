@@ -2,6 +2,10 @@ package mcpoauth
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -48,34 +52,145 @@ func oauthError(status int, code string, description ...string) *web.Response {
 	return applyCORSHeaders(web.JSON(payload).WithStatus(status))
 }
 
-// CanonicalOrigin resolves the trusted public origin from Config.BaseURL,
-// falling back to Laravel's APP_URL, and finally request Root().
-// It never trusts spoofed X-Forwarded-* headers.
-func (s *Server) CanonicalOrigin(r *web.Request) string {
+const (
+	sealedAPIKeyPrefix = "enc:v1:"
+	sealedAPIKeyAAD    = "mcpoauth:api-key:v1"
+)
+
+func deriveAPIKeySealKey(raw string) ([]byte, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, ErrMissingEncryptionKey
+	}
+	material := []byte(trimmed)
+	if b64, ok := strings.CutPrefix(trimmed, "base64:"); ok {
+		if decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64)); err == nil && len(decoded) > 0 {
+			material = decoded
+		}
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte("mcpoauth:api-key-seal:v1:"))
+	_, _ = h.Write(material)
+	return h.Sum(nil), nil
+}
+
+func (s *Server) apiKeySealKeys() (primary []byte, fallbacks [][]byte, err error) {
+	s.mu.RLock()
+	encKey := strings.TrimSpace(s.cfg.EncryptionKey)
+	appKey := strings.TrimSpace(s.appKey)
+	prevKeys := slices.Clone(s.prevAppKeys)
+	s.mu.RUnlock()
+
+	primaryRaw := encKey
+	if primaryRaw == "" {
+		primaryRaw = appKey
+	}
+	if primaryRaw == "" {
+		return nil, nil, ErrMissingEncryptionKey
+	}
+	primary, err = deriveAPIKeySealKey(primaryRaw)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, k := range prevKeys {
+		if derived, derr := deriveAPIKeySealKey(k); derr == nil {
+			fallbacks = append(fallbacks, derived)
+		}
+	}
+	return primary, fallbacks, nil
+}
+
+func (s *Server) sealAPIKey(plaintext string) (string, error) {
+	if plaintext == "" {
+		return "", nil
+	}
+	key, _, err := s.apiKeySealKeys()
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	ciphertext := gcm.Seal(nonce, nonce, []byte(plaintext), []byte(sealedAPIKeyAAD))
+	return sealedAPIKeyPrefix + base64.RawURLEncoding.EncodeToString(ciphertext), nil
+}
+
+func (s *Server) unsealAPIKey(sealed string) (string, error) {
+	if sealed == "" {
+		return "", nil
+	}
+	encoded, ok := strings.CutPrefix(sealed, sealedAPIKeyPrefix)
+	if !ok || encoded == "" {
+		return "", ErrDecryptAPIKey
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", ErrDecryptAPIKey
+	}
+	primary, fallbacks, err := s.apiKeySealKeys()
+	if err != nil {
+		return "", err
+	}
+	tryOpen := func(key []byte) (string, bool) {
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return "", false
+		}
+		gcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return "", false
+		}
+		nonceSize := gcm.NonceSize()
+		if len(raw) < nonceSize+gcm.Overhead() {
+			return "", false
+		}
+		plain, err := gcm.Open(nil, raw[:nonceSize], raw[nonceSize:], []byte(sealedAPIKeyAAD))
+		if err != nil {
+			return "", false
+		}
+		return string(plain), true
+	}
+	if plain, ok := tryOpen(primary); ok {
+		return plain, nil
+	}
+	for _, fb := range fallbacks {
+		if plain, ok := tryOpen(fb); ok {
+			return plain, nil
+		}
+	}
+	return "", ErrDecryptAPIKey
+}
+
+// CanonicalOrigin resolves the trusted public origin from Config.BaseURL or
+// Laravel's APP_URL. It fails closed with ErrMissingCanonicalOrigin when neither
+// is configured and never trusts r.Host, r.Root(), or X-Forwarded-* headers.
+func (s *Server) CanonicalOrigin(_ *web.Request) (string, error) {
 	s.mu.RLock()
 	baseURL := strings.TrimSpace(s.cfg.BaseURL)
 	appURL := strings.TrimSpace(s.appURL)
 	s.mu.RUnlock()
 
-	if baseURL != "" {
-		return strings.TrimRight(baseURL, "/")
+	raw := baseURL
+	if raw == "" {
+		raw = appURL
 	}
-	if appURL != "" {
-		return strings.TrimRight(appURL, "/")
+	if raw == "" {
+		return "", ErrMissingCanonicalOrigin
 	}
-	if r != nil {
-		if root := strings.TrimRight(r.Root(), "/"); root != "" {
-			return root
-		}
-		if r.Host != "" {
-			scheme := "http"
-			if r.TLS != nil {
-				scheme = "https"
-			}
-			return scheme + "://" + r.Host
-		}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("%w: invalid origin %q", ErrMissingCanonicalOrigin, raw)
 	}
-	return "http://localhost"
+	return strings.TrimRight(raw, "/"), nil
 }
 
 // ResolveGrantedScopes narrows requested scopes against the server's allowed scopes
@@ -116,7 +231,10 @@ func (s *Server) handlePreflight(_ *web.Request) *web.Response {
 
 func (s *Server) handleAuthServerMetadata(r *web.Request) *web.Response {
 	cfg := s.Config()
-	origin := s.CanonicalOrigin(r)
+	origin, err := s.CanonicalOrigin(r)
+	if err != nil {
+		return oauthError(http.StatusInternalServerError, "server_error", "Canonical origin is not configured.")
+	}
 
 	grantTypes := []string{"authorization_code"}
 	if cfg.IssueRefreshTokens {
@@ -141,7 +259,10 @@ func (s *Server) handleAuthServerMetadata(r *web.Request) *web.Response {
 
 func (s *Server) handleProtectedResourceMetadata(r *web.Request) *web.Response {
 	cfg := s.Config()
-	origin := s.CanonicalOrigin(r)
+	origin, err := s.CanonicalOrigin(r)
+	if err != nil {
+		return oauthError(http.StatusInternalServerError, "server_error", "Canonical origin is not configured.")
+	}
 	mcpPath := cfg.NormalizedMCPPath()
 
 	return applyCORSHeaders(web.JSON(map[string]any{
@@ -345,7 +466,15 @@ func (s *Server) IssueAuthCode(ctx context.Context, input IssueCodeInput) (strin
 
 	issuer := strings.TrimRight(strings.TrimSpace(input.Issuer), "/")
 	if issuer == "" {
-		issuer = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+		issuer, err = s.CanonicalOrigin(nil)
+		if err != nil {
+			return "", "", err
+		}
+	}
+
+	sealedAPIKey, err := s.sealAPIKey(input.APIKey)
+	if err != nil {
+		return "", "", err
 	}
 
 	record := &AuthCode{
@@ -356,7 +485,7 @@ func (s *Server) IssueAuthCode(ctx context.Context, input IssueCodeInput) (strin
 		CodeChallenge: input.CodeChallenge,
 		Scope:         grantedScope,
 		Caller:        input.Caller,
-		APIKey:        input.APIKey,
+		APIKey:        sealedAPIKey,
 		CreatedAt:     now,
 		ExpiresAt:     now.Add(cfg.EffectiveCodeTTL()),
 	}
@@ -368,9 +497,23 @@ func (s *Server) IssueAuthCode(ctx context.Context, input IssueCodeInput) (strin
 }
 
 // BuildAuthorizeRedirect appends code and optional state query parameters to redirectURI.
+// It rejects malformed URIs, fragments, userinfo, non-http/https schemes, and non-loopback http:// URIs.
 func BuildAuthorizeRedirect(redirectURI, code, state string) (string, error) {
-	u, err := url.Parse(redirectURI)
-	if err != nil {
+	trimmed := strings.TrimSpace(redirectURI)
+	if trimmed == "" || strings.Contains(trimmed, "#") || strings.Contains(trimmed, "\\") {
+		return "", ErrInvalidRedirectURI
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] <= 0x20 || trimmed[i] >= 0x7f {
+			return "", ErrInvalidRedirectURI
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Opaque != "" || u.User != nil || u.Fragment != "" || u.RawFragment != "" || u.Host == "" || strings.Contains(u.Host, "@") {
+		return "", ErrInvalidRedirectURI
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && !(scheme == "http" && isLoopbackHost(u.Hostname())) {
 		return "", ErrInvalidRedirectURI
 	}
 	q := u.Query()
@@ -429,6 +572,7 @@ func (s *Server) handleAuthorizeForm(r *web.Request) *web.Response {
   <input type="hidden" name="client_id" value="%s">
   <input type="hidden" name="redirect_uri" value="%s">
   <input type="hidden" name="code_challenge" value="%s">
+  <input type="hidden" name="code_challenge_method" value="S256">
   <input type="hidden" name="state" value="%s">
   <input type="hidden" name="scope" value="%s">
   <input type="password" name="api_key" placeholder="API key" required autocomplete="off" style="padding:10px;border-radius:8px;border:1px solid #27272a;background:#18181b;color:#fff">
@@ -459,12 +603,14 @@ func (s *Server) handleAuthorizeForm(r *web.Request) *web.Response {
 }
 
 type authorizeSubmitInput struct {
-	ClientID      string `json:"client_id"`
-	RedirectURI   string `json:"redirect_uri"`
-	CodeChallenge string `json:"code_challenge"`
-	State         string `json:"state"`
-	Scope         string `json:"scope"`
-	APIKey        string `json:"api_key"`
+	ClientID            string `json:"client_id"`
+	RedirectURI         string `json:"redirect_uri"`
+	CodeChallenge       string `json:"code_challenge"`
+	CodeChallengeMethod string `json:"code_challenge_method"`
+	ResponseType        string `json:"response_type"`
+	State               string `json:"state"`
+	Scope               string `json:"scope"`
+	APIKey              string `json:"api_key"`
 }
 
 func parseFormOrJSON(r *web.Request, dst any) (map[string]string, error) {
@@ -515,13 +661,18 @@ func (s *Server) handleAuthorizeSubmit(r *web.Request) *web.Response {
 		form.ClientID = flat["client_id"]
 		form.RedirectURI = flat["redirect_uri"]
 		form.CodeChallenge = flat["code_challenge"]
+		form.CodeChallengeMethod = flat["code_challenge_method"]
+		form.ResponseType = flat["response_type"]
 		form.State = flat["state"]
 		form.Scope = flat["scope"]
 		form.APIKey = flat["api_key"]
 	}
 
-	if !IsValidPKCEChallenge(form.CodeChallenge) {
-		return applyHTMLSecurityHeaders(web.Text("Invalid PKCE code_challenge").WithStatus(http.StatusBadRequest))
+	if form.ResponseType != "" && form.ResponseType != "code" {
+		return applyHTMLSecurityHeaders(web.Text("Unsupported response_type").WithStatus(http.StatusBadRequest))
+	}
+	if form.CodeChallengeMethod != "S256" || !IsValidPKCEChallenge(form.CodeChallenge) {
+		return applyHTMLSecurityHeaders(web.Text("PKCE S256 code_challenge_method and valid code_challenge are required").WithStatus(http.StatusBadRequest))
 	}
 
 	client, err := s.resolveRegisteredClient(r.Context(), form.ClientID, form.RedirectURI)
@@ -548,7 +699,10 @@ func (s *Server) handleAuthorizeSubmit(r *web.Request) *web.Response {
 		return applyHTMLSecurityHeaders(web.Text("Invalid or inactive API key").WithStatus(http.StatusUnauthorized))
 	}
 
-	origin := s.CanonicalOrigin(r)
+	origin, err := s.CanonicalOrigin(r)
+	if err != nil {
+		return web.Fail(err)
+	}
 	cfg := s.Config()
 	persistedAPIKey := rawKey
 	if cfg.KeyLookup != nil && caller.APIKeyID != "" {
@@ -569,6 +723,9 @@ func (s *Server) handleAuthorizeSubmit(r *web.Request) *web.Response {
 				"error":             "invalid_scope",
 				"error_description": "Requested scope exceeds key permissions.",
 			}).WithStatus(http.StatusBadRequest))
+		}
+		if errors.Is(err, ErrMissingEncryptionKey) || errors.Is(err, ErrMissingCanonicalOrigin) {
+			return web.Fail(err)
 		}
 		return applyHTMLSecurityHeaders(web.Text("Invalid authorization request").WithStatus(http.StatusBadRequest))
 	}
@@ -718,7 +875,10 @@ func (s *Server) handleToken(r *web.Request) *web.Response {
 
 func (s *Server) handleAuthorizationCodeGrant(r *web.Request, payload tokenRequest) *web.Response {
 	cfg := s.Config()
-	origin := s.CanonicalOrigin(r)
+	origin, err := s.CanonicalOrigin(r)
+	if err != nil {
+		return oauthError(http.StatusInternalServerError, "server_error", "Canonical origin is not configured.")
+	}
 	now := cfg.now()
 
 	if !IsValidPKCEVerifier(payload.CodeVerifier) {
@@ -763,8 +923,13 @@ func (s *Server) handleAuthorizationCodeGrant(r *web.Request, payload tokenReque
 		return web.Fail(err)
 	}
 
+	rawAPIKey, err := s.unsealAPIKey(consumed.APIKey)
+	if err != nil {
+		return web.Fail(err)
+	}
+
 	familyID := uuid.NewString()
-	return s.mintTokenResponse(r.Context(), origin, familyID, consumed.ClientID, consumed.Scope, consumed.Caller, consumed.APIKey)
+	return s.mintTokenResponse(r.Context(), origin, familyID, consumed.ClientID, consumed.Scope, consumed.Caller, rawAPIKey)
 }
 
 func (s *Server) handleRefreshTokenGrant(r *web.Request, payload tokenRequest) *web.Response {
@@ -772,7 +937,10 @@ func (s *Server) handleRefreshTokenGrant(r *web.Request, payload tokenRequest) *
 	if !cfg.IssueRefreshTokens {
 		return oauthError(http.StatusBadRequest, "unsupported_grant_type")
 	}
-	origin := s.CanonicalOrigin(r)
+	origin, err := s.CanonicalOrigin(r)
+	if err != nil {
+		return oauthError(http.StatusInternalServerError, "server_error", "Canonical origin is not configured.")
+	}
 	now := cfg.now()
 
 	if !strings.HasPrefix(payload.RefreshToken, RefreshTokenPrefix) {
@@ -809,8 +977,14 @@ func (s *Server) handleRefreshTokenGrant(r *web.Request, payload tokenRequest) *
 	// verifier errors do not burn the token, while confirmed key revocation revokes the family.
 	caller := stored.Caller
 	liveChecked := false
+	var rawAPIKey string
 	if stored.APIKey != "" {
-		liveCaller, err := s.verifyAPIKey(r.Context(), stored.APIKey)
+		var err error
+		rawAPIKey, err = s.unsealAPIKey(stored.APIKey)
+		if err != nil {
+			return web.Fail(err)
+		}
+		liveCaller, err := s.verifyAPIKey(r.Context(), rawAPIKey)
 		if err != nil {
 			return web.Fail(err)
 		}
@@ -874,7 +1048,7 @@ func (s *Server) handleRefreshTokenGrant(r *web.Request, payload tokenRequest) *
 		return web.Fail(err)
 	}
 
-	return s.mintTokenResponse(r.Context(), origin, consumed.FamilyID, consumed.ClientID, grantedScope, caller, consumed.APIKey)
+	return s.mintTokenResponse(r.Context(), origin, consumed.FamilyID, consumed.ClientID, grantedScope, caller, rawAPIKey)
 }
 
 func (s *Server) mintTokenResponse(
@@ -886,6 +1060,11 @@ func (s *Server) mintTokenResponse(
 	cfg := s.Config()
 	now := cfg.now()
 	tokenTTL := cfg.EffectiveTokenTTL()
+
+	atSealedKey, err := s.sealAPIKey(apiKey)
+	if err != nil {
+		return web.Fail(err)
+	}
 
 	atSuffix, err := randomToken(32)
 	if err != nil {
@@ -899,7 +1078,7 @@ func (s *Server) mintTokenResponse(
 		ClientID:  clientID,
 		Scope:     scope,
 		Caller:    caller,
-		APIKey:    apiKey,
+		APIKey:    atSealedKey,
 		CreatedAt: now,
 		ExpiresAt: now.Add(tokenTTL),
 	}
@@ -918,6 +1097,10 @@ func (s *Server) mintTokenResponse(
 	}
 
 	if cfg.IssueRefreshTokens {
+		rtSealedKey, err := s.sealAPIKey(apiKey)
+		if err != nil {
+			return web.Fail(err)
+		}
 		rtSuffix, err := randomToken(32)
 		if err != nil {
 			return web.Fail(err)
@@ -931,7 +1114,7 @@ func (s *Server) mintTokenResponse(
 			ClientID:  clientID,
 			Scope:     scope,
 			Caller:    caller,
-			APIKey:    apiKey,
+			APIKey:    rtSealedKey,
 			CreatedAt: now,
 			ExpiresAt: rtExpiresAt,
 		}

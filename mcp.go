@@ -63,7 +63,11 @@ func (s *Server) resolveCaller(ctx context.Context, r *web.Request, origin strin
 		caller.ClientID = stored.ClientID
 
 		if stored.APIKey != "" {
-			live, err := s.verifyAPIKey(ctx, stored.APIKey)
+			rawAPIKey, err := s.unsealAPIKey(stored.APIKey)
+			if err != nil {
+				return nil, err
+			}
+			live, err := s.verifyAPIKey(ctx, rawAPIKey)
 			if err != nil {
 				return nil, err
 			}
@@ -140,7 +144,10 @@ func (s *Server) handleMCPHint(_ *web.Request) *web.Response {
 }
 
 func (s *Server) handleLLMsTxt(r *web.Request) *web.Response {
-	origin := s.CanonicalOrigin(r)
+	origin, err := s.CanonicalOrigin(r)
+	if err != nil {
+		return web.Text("Canonical origin is not configured.").WithStatus(http.StatusInternalServerError)
+	}
 	body := s.RenderLLMsTxt(origin)
 	return web.Text(body).
 		WithHeader("Content-Type", "text/plain; charset=utf-8").
@@ -149,7 +156,10 @@ func (s *Server) handleLLMsTxt(r *web.Request) *web.Response {
 
 func (s *Server) handleMCPPost(r *web.Request) *web.Response {
 	cfg := s.Config()
-	origin := s.CanonicalOrigin(r)
+	origin, err := s.CanonicalOrigin(r)
+	if err != nil {
+		return web.Fail(err)
+	}
 	mcpPath := cfg.NormalizedMCPPath()
 
 	caller, err := s.resolveCaller(r.Context(), r, origin)

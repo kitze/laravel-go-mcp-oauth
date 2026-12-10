@@ -48,6 +48,12 @@ var (
 	ErrUnknownClient = errors.New("mcpoauth: unknown client")
 	// ErrClientStoreFull indicates dynamic client registration capacity is full.
 	ErrClientStoreFull = errors.New("mcpoauth: client store capacity reached")
+	// ErrMissingCanonicalOrigin indicates neither Config.BaseURL nor APP_URL is configured.
+	ErrMissingCanonicalOrigin = errors.New("mcpoauth: BaseURL or APP_URL must be configured")
+	// ErrMissingEncryptionKey indicates no encryption key is configured to seal API keys at rest.
+	ErrMissingEncryptionKey = errors.New("mcpoauth: EncryptionKey, MCP_ENCRYPTION_KEY, or APP_KEY is required to seal API keys at rest")
+	// ErrDecryptAPIKey indicates a sealed API key could not be decrypted or authenticated.
+	ErrDecryptAPIKey = errors.New("mcpoauth: failed to decrypt sealed API key")
 )
 
 // RPCError allows tool or resource handlers to return a specific JSON-RPC 2.0 error code.

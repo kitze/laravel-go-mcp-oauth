@@ -25,6 +25,8 @@ type Server struct {
 	mu            sync.RWMutex
 	cfg           Config
 	appURL        string
+	appKey        string
+	prevAppKeys   []string
 	store         Store
 	verifier      KeyVerifier
 	tokenVerifier TokenVerifier
@@ -37,11 +39,11 @@ func New(configure ...func(*Config)) *Server {
 	s := &Server{
 		configure: configure,
 	}
-	s.applyConfig(DefaultConfig(), "")
+	s.applyConfig(DefaultConfig(), "", "", nil)
 	return s
 }
 
-func (s *Server) applyConfig(base Config, appURL string) {
+func (s *Server) applyConfig(base Config, appURL, appKey string, prevAppKeys []string) {
 	cfg := base
 	for _, fn := range s.configure {
 		if fn != nil {
@@ -62,15 +64,28 @@ func (s *Server) applyConfig(base Config, appURL string) {
 	}
 	s.cfg = cfg
 	s.appURL = appURL
+	s.appKey = appKey
+	s.prevAppKeys = slices.Clone(prevAppKeys)
 }
 
 // Register installs the mcpoauth service and mounts OAuth 2.1 + MCP routes on a Laravel app.
 func (s *Server) Register(app *laravel.Registrar) error {
-	var appURL string
-	if appCfg := app.Config(); appCfg != nil {
-		appURL = appCfg.App.URL
+	var appURL, appKey string
+	var prevAppKeys []string
+	if env := app.Env(); env != nil {
+		appURL = strings.TrimSpace(env.String("APP_URL", ""))
 	}
-	s.applyConfig(configFromEnv(app.Env()), appURL)
+	if appCfg := app.Config(); appCfg != nil {
+		if appURL == "" {
+			candidate := strings.TrimSpace(appCfg.App.URL)
+			if app.Env() == nil || (candidate != "" && candidate != "http://localhost") {
+				appURL = candidate
+			}
+		}
+		appKey = appCfg.App.Key
+		prevAppKeys = appCfg.App.PreviousKeys
+	}
+	s.applyConfig(configFromEnv(app.Env()), appURL, appKey, prevAppKeys)
 
 	cfg := s.Config()
 	if err := cfg.Validate(); err != nil {

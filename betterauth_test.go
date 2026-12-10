@@ -696,11 +696,12 @@ func TestBetterAuthStoreEndToEndOAuthAndCompositeStore(t *testing.T) {
 	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 	challenge := mcpoauth.SHA256Base64URL(verifier)
 	authRec, _ := postForm(t, app, "/oauth/authorize", url.Values{
-		"client_id":      {clientID},
-		"redirect_uri":   {"http://127.0.0.1:41234/cb"},
-		"code_challenge": {challenge},
-		"scope":          {"demo:read"},
-		"api_key":        {"ro_key_123"},
+		"client_id":             {clientID},
+		"redirect_uri":          {"http://127.0.0.1:41234/cb"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"scope":                 {"demo:read"},
+		"api_key":               {"ro_key_123"},
 	}, nil)
 	if authRec.Code != http.StatusSeeOther {
 		t.Fatalf("authorize status=%d body=%s", authRec.Code, authRec.Body.String())
