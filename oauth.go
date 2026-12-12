@@ -1132,7 +1132,7 @@ func (s *Server) mintTokenResponse(
 			if rtExpiresAt.After(desiredExp) {
 				desiredExp = rtExpiresAt
 			}
-			if desiredExp.After(client.ExpiresAt) {
+			if !client.ExpiresAt.IsZero() && desiredExp.After(client.ExpiresAt) {
 				client.ExpiresAt = desiredExp
 				_ = s.Store().SaveClient(ctx, client)
 			}
