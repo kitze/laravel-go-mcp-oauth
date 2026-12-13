@@ -175,14 +175,47 @@ func configFromEnv(env *config.Env) Config {
 	return cfg
 }
 
+// parseCanonicalOrigin validates and normalizes a bare http(s) origin without
+// userinfo, non-root path, query string, or fragment.
+func parseCanonicalOrigin(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ErrMissingCanonicalOrigin
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] <= 0x20 || trimmed[i] >= 0x7f {
+			return "", fmt.Errorf("%w: invalid origin %q", ErrMissingCanonicalOrigin, trimmed)
+		}
+	}
+	if strings.Contains(trimmed, "#") || strings.Contains(trimmed, "\\") {
+		return "", fmt.Errorf("%w: invalid origin %q", ErrMissingCanonicalOrigin, trimmed)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil ||
+		(u.Scheme != "http" && u.Scheme != "https") ||
+		u.Hostname() == "" ||
+		u.User != nil ||
+		u.Opaque != "" ||
+		(u.Path != "" && u.Path != "/") ||
+		(u.RawPath != "" && u.RawPath != "/") ||
+		u.RawQuery != "" ||
+		u.ForceQuery ||
+		u.Fragment != "" ||
+		u.RawFragment != "" ||
+		strings.Contains(u.Host, "@") ||
+		strings.HasSuffix(u.Host, ":") {
+		return "", fmt.Errorf("%w: invalid origin %q", ErrMissingCanonicalOrigin, trimmed)
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
 // Validate checks startup invariants.
 func (c Config) Validate() error {
 	if strings.TrimSpace(c.ReadScope) == "" || strings.TrimSpace(c.WriteScope) == "" {
 		return fmt.Errorf("mcpoauth: read and write scopes must not be empty")
 	}
 	if base := strings.TrimSpace(c.BaseURL); base != "" {
-		u, err := url.Parse(base)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		if _, err := parseCanonicalOrigin(base); err != nil {
 			return fmt.Errorf("mcpoauth: invalid BaseURL %q", base)
 		}
 	}

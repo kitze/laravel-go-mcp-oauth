@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -22,29 +23,49 @@ import (
 type Server struct {
 	configure []func(*Config)
 
-	mu            sync.RWMutex
-	cfg           Config
-	appURL        string
-	appKey        string
-	prevAppKeys   []string
-	store         Store
-	verifier      KeyVerifier
-	tokenVerifier TokenVerifier
-	tools         []*registeredTool
-	resources     []*registeredResource
+	initMu           sync.Mutex
+	mu               sync.RWMutex
+	configured       bool
+	tokenVerifierSet bool
+	cfg              Config
+	appURL           string
+	appKey           string
+	prevAppKeys      []string
+	store            Store
+	verifier         KeyVerifier
+	tokenVerifier    TokenVerifier
+	tools            []*registeredTool
+	resources        []*registeredResource
 }
 
 // New creates a new mcpoauth Server and laravel.Package.
+// Configuration callbacks are executed lazily once (either during Register with
+// environment defaults loaded, or on first direct Config/Store access).
 func New(configure ...func(*Config)) *Server {
-	s := &Server{
-		configure: configure,
+	return &Server{
+		configure: slices.Clone(configure),
 	}
-	s.applyConfig(DefaultConfig(), "", "", nil)
-	return s
 }
 
-func (s *Server) applyConfig(base Config, appURL, appKey string, prevAppKeys []string) {
-	cfg := base
+func (s *Server) ensureConfigured() {
+	s.mu.RLock()
+	done := s.configured
+	s.mu.RUnlock()
+	if done {
+		return
+	}
+
+	s.initMu.Lock()
+	defer s.initMu.Unlock()
+
+	s.mu.RLock()
+	done = s.configured
+	s.mu.RUnlock()
+	if done {
+		return
+	}
+
+	cfg := DefaultConfig()
 	for _, fn := range s.configure {
 		if fn != nil {
 			fn(&cfg)
@@ -53,19 +74,131 @@ func (s *Server) applyConfig(base Config, appURL, appKey string, prevAppKeys []s
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.publishConfigLocked(cfg)
+	s.configured = true
+}
 
-	if cfg.Store != nil {
-		s.store = cfg.Store
-	} else if s.store == nil {
-		s.store = NewMemoryStore()
+func (s *Server) publishConfigLocked(cfg Config) {
+	if s.store == nil {
+		if cfg.Store != nil {
+			s.store = cfg.Store
+		} else {
+			s.store = NewMemoryStore()
+		}
 	}
-	if cfg.TokenVerifier != nil {
+	if cfg.TokenVerifier != nil && !s.tokenVerifierSet {
 		s.tokenVerifier = cfg.TokenVerifier
 	}
+	cfg.AllowedRedirectPrefixes = slices.Clone(cfg.AllowedRedirectPrefixes)
+	cfg.Store = s.store
 	s.cfg = cfg
+}
+
+func mergeEnvDefaults(current, defaults, envCfg Config) Config {
+	if current.AppName == defaults.AppName && envCfg.AppName != defaults.AppName {
+		current.AppName = envCfg.AppName
+	}
+	if current.ServerVersion == defaults.ServerVersion && envCfg.ServerVersion != defaults.ServerVersion {
+		current.ServerVersion = envCfg.ServerVersion
+	}
+	if current.AppDescription == defaults.AppDescription && envCfg.AppDescription != defaults.AppDescription {
+		current.AppDescription = envCfg.AppDescription
+	}
+	if current.BaseURL == defaults.BaseURL && envCfg.BaseURL != defaults.BaseURL {
+		current.BaseURL = envCfg.BaseURL
+	}
+	if current.MCPPath == defaults.MCPPath && envCfg.MCPPath != defaults.MCPPath {
+		current.MCPPath = envCfg.MCPPath
+	}
+	if current.RESTBasePath == defaults.RESTBasePath && envCfg.RESTBasePath != defaults.RESTBasePath {
+		current.RESTBasePath = envCfg.RESTBasePath
+	}
+	if current.OpenAPIPath == defaults.OpenAPIPath && envCfg.OpenAPIPath != defaults.OpenAPIPath {
+		current.OpenAPIPath = envCfg.OpenAPIPath
+	}
+	if current.APIKeysPath == defaults.APIKeysPath && envCfg.APIKeysPath != defaults.APIKeysPath {
+		current.APIKeysPath = envCfg.APIKeysPath
+	}
+	if current.ReadScope == defaults.ReadScope && envCfg.ReadScope != defaults.ReadScope {
+		current.ReadScope = envCfg.ReadScope
+	}
+	if current.WriteScope == defaults.WriteScope && envCfg.WriteScope != defaults.WriteScope {
+		current.WriteScope = envCfg.WriteScope
+	}
+	if current.CodeTTL == defaults.CodeTTL && envCfg.CodeTTL != defaults.CodeTTL {
+		current.CodeTTL = envCfg.CodeTTL
+	}
+	if current.TokenTTL == defaults.TokenTTL && envCfg.TokenTTL != defaults.TokenTTL {
+		current.TokenTTL = envCfg.TokenTTL
+	}
+	if current.RefreshTokenTTL == defaults.RefreshTokenTTL && envCfg.RefreshTokenTTL != defaults.RefreshTokenTTL {
+		current.RefreshTokenTTL = envCfg.RefreshTokenTTL
+	}
+	if current.ClientTTL == defaults.ClientTTL && envCfg.ClientTTL != defaults.ClientTTL {
+		current.ClientTTL = envCfg.ClientTTL
+	}
+	if current.AllowDynamicRegistration == defaults.AllowDynamicRegistration && envCfg.AllowDynamicRegistration != defaults.AllowDynamicRegistration {
+		current.AllowDynamicRegistration = envCfg.AllowDynamicRegistration
+	}
+	if current.AllowLoopbackRedirects == defaults.AllowLoopbackRedirects && envCfg.AllowLoopbackRedirects != defaults.AllowLoopbackRedirects {
+		current.AllowLoopbackRedirects = envCfg.AllowLoopbackRedirects
+	}
+	if len(current.AllowedRedirectPrefixes) == 0 && len(envCfg.AllowedRedirectPrefixes) > 0 {
+		current.AllowedRedirectPrefixes = slices.Clone(envCfg.AllowedRedirectPrefixes)
+	}
+	if current.DisableLlmsTxt == defaults.DisableLlmsTxt && envCfg.DisableLlmsTxt != defaults.DisableLlmsTxt {
+		current.DisableLlmsTxt = envCfg.DisableLlmsTxt
+	}
+	if current.AllowUnauthenticatedDiscovery == defaults.AllowUnauthenticatedDiscovery && envCfg.AllowUnauthenticatedDiscovery != defaults.AllowUnauthenticatedDiscovery {
+		current.AllowUnauthenticatedDiscovery = envCfg.AllowUnauthenticatedDiscovery
+	}
+	if current.IssueRefreshTokens == defaults.IssueRefreshTokens && envCfg.IssueRefreshTokens != defaults.IssueRefreshTokens {
+		current.IssueRefreshTokens = envCfg.IssueRefreshTokens
+	}
+	if current.EncryptionKey == defaults.EncryptionKey && envCfg.EncryptionKey != defaults.EncryptionKey {
+		current.EncryptionKey = envCfg.EncryptionKey
+	}
+	return current
+}
+
+func (s *Server) applyRegistrationConfig(env *config.Env, appURL, appKey string, prevAppKeys []string) (Config, error) {
+	s.initMu.Lock()
+	defer s.initMu.Unlock()
+
+	envCfg := configFromEnv(env)
+
+	s.mu.RLock()
+	alreadyConfigured := s.configured
+	currentCfg := s.cfg
+	s.mu.RUnlock()
+
+	var cfg Config
+	if alreadyConfigured {
+		cfg = mergeEnvDefaults(currentCfg, DefaultConfig(), envCfg)
+	} else {
+		cfg = envCfg
+		for _, fn := range s.configure {
+			if fn != nil {
+				fn(&cfg)
+			}
+		}
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.publishConfigLocked(cfg)
 	s.appURL = appURL
 	s.appKey = appKey
 	s.prevAppKeys = slices.Clone(prevAppKeys)
+	s.configured = true
+
+	cp := s.cfg
+	cp.AllowedRedirectPrefixes = slices.Clone(s.cfg.AllowedRedirectPrefixes)
+	return cp, nil
 }
 
 // Register installs the mcpoauth service and mounts OAuth 2.1 + MCP routes on a Laravel app.
@@ -85,10 +218,8 @@ func (s *Server) Register(app *laravel.Registrar) error {
 		appKey = appCfg.App.Key
 		prevAppKeys = appCfg.App.PreviousKeys
 	}
-	s.applyConfig(configFromEnv(app.Env()), appURL, appKey, prevAppKeys)
-
-	cfg := s.Config()
-	if err := cfg.Validate(); err != nil {
+	cfg, err := s.applyRegistrationConfig(app.Env(), appURL, appKey, prevAppKeys)
+	if err != nil {
 		return err
 	}
 
@@ -180,6 +311,7 @@ func From(ctx context.Context) *Server {
 
 // Config returns a copy of the active server configuration.
 func (s *Server) Config() Config {
+	s.ensureConfigured()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	cp := s.cfg
@@ -189,6 +321,7 @@ func (s *Server) Config() Config {
 
 // Store returns the backing OAuth Store.
 func (s *Server) Store() Store {
+	s.ensureConfigured()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.store
@@ -208,6 +341,7 @@ func (s *Server) SetTokenVerifier(verifier TokenVerifier) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tokenVerifier = verifier
+	s.tokenVerifierSet = true
 }
 
 func (s *Server) verifyAPIKey(ctx context.Context, rawKey string) (*Caller, error) {
@@ -221,6 +355,7 @@ func (s *Server) verifyAPIKey(ctx context.Context, rawKey string) (*Caller, erro
 }
 
 func (s *Server) verifyBearerToken(ctx context.Context, rawToken, origin string) (*Caller, error) {
+	s.ensureConfigured()
 	s.mu.RLock()
 	verifier := s.tokenVerifier
 	s.mu.RUnlock()
@@ -230,10 +365,130 @@ func (s *Server) verifyBearerToken(ctx context.Context, rawToken, origin string)
 	return verifier(ctx, rawToken, origin)
 }
 
+func cloneSchema(src map[string]any) (map[string]any, error) {
+	if src == nil {
+		return nil, nil
+	}
+	if _, err := json.Marshal(src); err != nil {
+		return nil, err
+	}
+	cloned, ok := deepCloneAny(src).(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("schema root must be a map")
+	}
+	return cloned, nil
+}
+
+func deepCloneAny(v any) any {
+	if v == nil {
+		return nil
+	}
+	switch val := v.(type) {
+	case map[string]any:
+		if val == nil {
+			return map[string]any(nil)
+		}
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			out[k] = deepCloneAny(elem)
+		}
+		return out
+	case []any:
+		if val == nil {
+			return []any(nil)
+		}
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = deepCloneAny(elem)
+		}
+		return out
+	case []string:
+		return slices.Clone(val)
+	case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, json.Number:
+		return val
+	}
+
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Map:
+		if rv.IsNil() {
+			return v
+		}
+		out := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		iter := rv.MapRange()
+		for iter.Next() {
+			k := deepCloneReflect(iter.Key())
+			elem := deepCloneReflect(iter.Value())
+			out.SetMapIndex(k, elem)
+		}
+		return out.Interface()
+	case reflect.Slice:
+		if rv.IsNil() {
+			return v
+		}
+		out := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out.Index(i).Set(deepCloneReflect(rv.Index(i)))
+		}
+		return out.Interface()
+	case reflect.Array:
+		out := reflect.New(rv.Type()).Elem()
+		for i := 0; i < rv.Len(); i++ {
+			out.Index(i).Set(deepCloneReflect(rv.Index(i)))
+		}
+		return out.Interface()
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return v
+		}
+		out := reflect.New(rv.Type().Elem())
+		out.Elem().Set(deepCloneReflect(rv.Elem()))
+		return out.Interface()
+	default:
+		return v
+	}
+}
+
+func deepCloneReflect(rv reflect.Value) reflect.Value {
+	if !rv.IsValid() {
+		return rv
+	}
+	if rv.Kind() == reflect.Interface {
+		if rv.IsNil() {
+			return reflect.Zero(rv.Type())
+		}
+		cloned := deepCloneAny(rv.Interface())
+		if cloned == nil {
+			return reflect.Zero(rv.Type())
+		}
+		return reflect.ValueOf(cloned)
+	}
+	if !rv.CanInterface() {
+		return rv
+	}
+	cloned := deepCloneAny(rv.Interface())
+	if cloned == nil {
+		return reflect.Zero(rv.Type())
+	}
+	cv := reflect.ValueOf(cloned)
+	if cv.Type().AssignableTo(rv.Type()) {
+		return cv
+	}
+	return rv
+}
+
 // RegisterTool registers (or replaces by name) an MCP tool and its handler.
+// InputSchema is validated for JSON compatibility and deep-cloned so subsequent
+// mutations by the caller cannot alter the registered tool or race with MCP reads.
 func (s *Server) RegisterTool(tool Tool, handler ToolHandler) {
 	if tool.InputSchema == nil {
 		tool.InputSchema = map[string]any{"type": "object", "properties": map[string]any{}}
+	} else {
+		cloned, err := cloneSchema(tool.InputSchema)
+		if err != nil {
+			panic(fmt.Sprintf("mcpoauth: invalid InputSchema for tool %q: %v", tool.Name, err))
+		}
+		tool.InputSchema = cloned
 	}
 	var ann ToolAnnotations
 	if tool.Annotations != nil {
@@ -241,6 +496,7 @@ func (s *Server) RegisterTool(tool Tool, handler ToolHandler) {
 	} else {
 		ann = ClassifyToolAnnotations(tool.Name, tool.IsQuery)
 	}
+	tool.Annotations = nil
 
 	rt := &registeredTool{
 		tool:        tool,
@@ -277,13 +533,16 @@ func (s *Server) RegisterResource(resource Resource, handler ResourceHandler) {
 	s.resources = append(filtered, rr)
 }
 
-// Tools returns a snapshot of all registered MCP tools.
+// Tools returns a deep-cloned snapshot of all registered MCP tools.
 func (s *Server) Tools() []Tool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]Tool, len(s.tools))
 	for i, rt := range s.tools {
 		t := rt.tool
+		if cloned, ok := deepCloneAny(rt.tool.InputSchema).(map[string]any); ok {
+			t.InputSchema = cloned
+		}
 		ann := rt.annotations
 		t.Annotations = &ann
 		out[i] = t
@@ -348,10 +607,11 @@ func (s *Server) toolsListPayload(cfg Config) []map[string]any {
 		security := []map[string]any{
 			{"type": "oauth2", "scopes": []string{requiredScope}},
 		}
+		inputSchema, _ := deepCloneAny(rt.tool.InputSchema).(map[string]any)
 		out = append(out, map[string]any{
 			"name":            rt.tool.Name,
 			"description":     rt.tool.Description,
-			"inputSchema":     rt.tool.InputSchema,
+			"inputSchema":     inputSchema,
 			"annotations":     rt.annotations,
 			"securitySchemes": security,
 			"_meta":           map[string]any{"securitySchemes": security},

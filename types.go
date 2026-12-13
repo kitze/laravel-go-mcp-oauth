@@ -54,6 +54,10 @@ var (
 	ErrMissingEncryptionKey = errors.New("mcpoauth: EncryptionKey, MCP_ENCRYPTION_KEY, or APP_KEY is required to seal API keys at rest")
 	// ErrDecryptAPIKey indicates a sealed API key could not be decrypted or authenticated.
 	ErrDecryptAPIKey = errors.New("mcpoauth: failed to decrypt sealed API key")
+	// ErrRequestBodyTooLarge indicates an HTTP request body exceeded the configured size limit.
+	ErrRequestBodyTooLarge = errors.New("mcpoauth: request body too large")
+	// ErrIncompleteStoreConfig indicates a strict persistent store is missing required repositories.
+	ErrIncompleteStoreConfig = errors.New("mcpoauth: incomplete persistent store configuration")
 )
 
 // RPCError allows tool or resource handlers to return a specific JSON-RPC 2.0 error code.
@@ -141,11 +145,48 @@ type ToolContent struct {
 	MimeType string `json:"mimeType,omitempty"`
 }
 
+// MarshalJSON ensures required fields for standard MCP content types (such as
+// "text" for type "text", or "data" and "mimeType" for "image"/"audio") are
+// always serialized even when empty.
+func (c ToolContent) MarshalJSON() ([]byte, error) {
+	switch c.Type {
+	case "text":
+		type textContent struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Data     string `json:"data,omitempty"`
+			MimeType string `json:"mimeType,omitempty"`
+		}
+		return json.Marshal(textContent(c))
+	case "image", "audio":
+		type mediaContent struct {
+			Type     string `json:"type"`
+			Text     string `json:"text,omitempty"`
+			Data     string `json:"data"`
+			MimeType string `json:"mimeType"`
+		}
+		return json.Marshal(mediaContent(c))
+	default:
+		type rawContent ToolContent
+		return json.Marshal(rawContent(c))
+	}
+}
+
 // ToolResult allows a ToolHandler to return explicit MCP content blocks and error flags.
 type ToolResult struct {
 	Content []ToolContent  `json:"content"`
 	IsError bool           `json:"isError,omitempty"`
 	Meta    map[string]any `json:"_meta,omitempty"`
+}
+
+// MarshalJSON normalizes a nil Content slice to an empty JSON array ("[]") as required by MCP.
+func (r ToolResult) MarshalJSON() ([]byte, error) {
+	type rawToolResult ToolResult
+	out := rawToolResult(r)
+	if out.Content == nil {
+		out.Content = []ToolContent{}
+	}
+	return json.Marshal(out)
 }
 
 // ToolHandler executes an MCP tool call. Return any JSON-serializable value or *ToolResult.
@@ -171,6 +212,22 @@ type ResourceContent struct {
 	MimeType string `json:"mimeType,omitempty"`
 	Text     string `json:"text,omitempty"`
 	Blob     string `json:"blob,omitempty"`
+}
+
+// MarshalJSON ensures text resources always serialize a "text" property even when empty,
+// while binary resources (non-empty Blob) omit an empty "text" field.
+func (c ResourceContent) MarshalJSON() ([]byte, error) {
+	if c.Blob != "" {
+		type blobResourceContent ResourceContent
+		return json.Marshal(blobResourceContent(c))
+	}
+	type textResourceContent struct {
+		URI      string `json:"uri"`
+		MimeType string `json:"mimeType,omitempty"`
+		Text     string `json:"text"`
+		Blob     string `json:"blob,omitempty"`
+	}
+	return json.Marshal(textResourceContent(c))
 }
 
 // ResourceHandler reads a registered MCP resource.

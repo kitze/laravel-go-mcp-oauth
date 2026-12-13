@@ -226,11 +226,9 @@ func (s *Server) handleMCPPost(r *web.Request) *web.Response {
 		return jsonRPCError(http.StatusBadRequest, nil, ErrCodeInvalidRequest, "Invalid Request", nil)
 	}
 
-	idVal, hasID := obj["id"]
-	jsonrpcVer, _ := obj["jsonrpc"].(string)
-	method, _ := obj["method"].(string)
-	if jsonrpcVer != "2.0" || method == "" {
-		return jsonRPCError(http.StatusBadRequest, idVal, ErrCodeInvalidRequest, "Invalid Request", nil)
+	_, hasID, _, errPayload := validateJSONRPCRequest(obj)
+	if errPayload != nil {
+		return applyMCPHeaders(web.JSON(errPayload).WithStatus(http.StatusBadRequest))
 	}
 
 	// JSON-RPC notifications (no "id" member) receive 202 Accepted with an empty body.
@@ -244,6 +242,56 @@ func (s *Server) handleMCPPost(r *web.Request) *web.Response {
 		res = res.WithHeader("WWW-Authenticate", wwwAuth)
 	}
 	return res
+}
+
+func isJSONInteger(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	i := 0
+	if raw[0] == '-' {
+		if len(raw) == 1 {
+			return false
+		}
+		i = 1
+	}
+	if raw[i] == '0' {
+		return i == len(raw)-1
+	}
+	for ; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidJSONRPCID(v any) bool {
+	switch id := v.(type) {
+	case string:
+		return true
+	case json.Number:
+		return isJSONInteger(id.String())
+	default:
+		return false
+	}
+}
+
+func validateJSONRPCRequest(obj map[string]any) (id any, hasID bool, method string, errPayload map[string]any) {
+	idVal, exists := obj["id"]
+	if exists {
+		if !isValidJSONRPCID(idVal) {
+			return nil, true, "", jsonRPCErrorPayload(nil, ErrCodeInvalidRequest, "Invalid Request", nil)
+		}
+		id = idVal
+		hasID = true
+	}
+	jsonrpcVer, okVer := obj["jsonrpc"].(string)
+	methodStr, okMethod := obj["method"].(string)
+	if !okVer || jsonrpcVer != "2.0" || !okMethod || methodStr == "" {
+		return id, hasID, "", jsonRPCErrorPayload(id, ErrCodeInvalidRequest, "Invalid Request", nil)
+	}
+	return id, hasID, methodStr, nil
 }
 
 func decodeJSONUseNumber(raw []byte) (any, error) {
@@ -290,11 +338,9 @@ func (s *Server) dispatchMCPObject(
 	caller *Caller,
 	obj map[string]any,
 ) (map[string]any, bool, string) {
-	idVal, hasID := obj["id"]
-	jsonrpcVer, _ := obj["jsonrpc"].(string)
-	method, _ := obj["method"].(string)
-	if jsonrpcVer != "2.0" || method == "" {
-		return jsonRPCErrorPayload(idVal, ErrCodeInvalidRequest, "Invalid Request", nil), false, ""
+	idVal, hasID, method, errPayload := validateJSONRPCRequest(obj)
+	if errPayload != nil {
+		return errPayload, false, ""
 	}
 	if !hasID {
 		return nil, true, ""
@@ -437,9 +483,16 @@ func (s *Server) handleToolCallPayload(
 	}
 
 	if tr, ok := result.(*ToolResult); ok && tr != nil {
-		return jsonRPCResultPayload(id, tr), ""
+		cp := *tr
+		if cp.Content == nil {
+			cp.Content = []ToolContent{}
+		}
+		return jsonRPCResultPayload(id, cp), ""
 	}
 	if tr, ok := result.(ToolResult); ok {
+		if tr.Content == nil {
+			tr.Content = []ToolContent{}
+		}
 		return jsonRPCResultPayload(id, tr), ""
 	}
 
@@ -505,6 +558,9 @@ func (s *Server) handleResourceReadPayload(
 		return jsonRPCErrorPayload(id, ErrCodeInternal, "Resource read failed.", nil), ""
 	}
 
+	if contents == nil {
+		contents = []ResourceContent{}
+	}
 	return jsonRPCResultPayload(id, map[string]any{
 		"contents": contents,
 	}), ""

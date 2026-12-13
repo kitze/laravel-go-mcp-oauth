@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"go.laravel.com/web"
@@ -75,6 +76,7 @@ func deriveAPIKeySealKey(raw string) ([]byte, error) {
 }
 
 func (s *Server) apiKeySealKeys() (primary []byte, fallbacks [][]byte, err error) {
+	s.ensureConfigured()
 	s.mu.RLock()
 	encKey := strings.TrimSpace(s.cfg.EncryptionKey)
 	appKey := strings.TrimSpace(s.appKey)
@@ -174,6 +176,7 @@ func (s *Server) unsealAPIKey(sealed string) (string, error) {
 // Laravel's APP_URL. It fails closed with ErrMissingCanonicalOrigin when neither
 // is configured and never trusts r.Host, r.Root(), or X-Forwarded-* headers.
 func (s *Server) CanonicalOrigin(_ *web.Request) (string, error) {
+	s.ensureConfigured()
 	s.mu.RLock()
 	baseURL := strings.TrimSpace(s.cfg.BaseURL)
 	appURL := strings.TrimSpace(s.appURL)
@@ -186,11 +189,7 @@ func (s *Server) CanonicalOrigin(_ *web.Request) (string, error) {
 	if raw == "" {
 		return "", ErrMissingCanonicalOrigin
 	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", fmt.Errorf("%w: invalid origin %q", ErrMissingCanonicalOrigin, raw)
-	}
-	return strings.TrimRight(raw, "/"), nil
+	return parseCanonicalOrigin(raw)
 }
 
 // ResolveGrantedScopes narrows requested scopes against the server's allowed scopes
@@ -281,6 +280,14 @@ func readBoundedBody(r *web.Request) ([]byte, bool, error) {
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, true, nil
+		}
+		var webErr *web.Error
+		if errors.As(err, &webErr) && webErr != nil && webErr.Status == http.StatusRequestEntityTooLarge {
+			return nil, true, nil
+		}
 		return nil, false, err
 	}
 	if len(raw) > maxRequestBodyBytes {
@@ -464,9 +471,14 @@ func (s *Server) IssueAuthCode(ctx context.Context, input IssueCodeInput) (strin
 	rawCode := AuthCodePrefix + rawSuffix
 	now := cfg.now()
 
-	issuer := strings.TrimRight(strings.TrimSpace(input.Issuer), "/")
+	issuer := strings.TrimSpace(input.Issuer)
 	if issuer == "" {
 		issuer, err = s.CanonicalOrigin(nil)
+		if err != nil {
+			return "", "", err
+		}
+	} else {
+		issuer, err = parseCanonicalOrigin(issuer)
 		if err != nil {
 			return "", "", err
 		}
@@ -497,7 +509,9 @@ func (s *Server) IssueAuthCode(ctx context.Context, input IssueCodeInput) (strin
 }
 
 // BuildAuthorizeRedirect appends code and optional state query parameters to redirectURI.
-// It rejects malformed URIs, fragments, userinfo, non-http/https schemes, and non-loopback http:// URIs.
+// It rejects malformed URIs, invalid query strings, fragments, userinfo, non-http/https
+// schemes, and non-loopback http:// URIs, while preserving existing query parameter order
+// and percent-encoding verbatim.
 func BuildAuthorizeRedirect(redirectURI, code, state string) (string, error) {
 	trimmed := strings.TrimSpace(redirectURI)
 	if trimmed == "" || strings.Contains(trimmed, "#") || strings.Contains(trimmed, "\\") {
@@ -516,12 +530,34 @@ func BuildAuthorizeRedirect(redirectURI, code, state string) (string, error) {
 	if scheme != "https" && !(scheme == "http" && isLoopbackHost(u.Hostname())) {
 		return "", ErrInvalidRedirectURI
 	}
-	q := u.Query()
-	q.Set("code", code)
-	if state != "" {
-		q.Set("state", state)
+
+	var kept []string
+	if u.RawQuery != "" {
+		if _, err := url.ParseQuery(u.RawQuery); err != nil {
+			return "", ErrInvalidRedirectURI
+		}
+		for seg := range strings.SplitSeq(u.RawQuery, "&") {
+			if seg == "" {
+				continue
+			}
+			rawKey, _, _ := strings.Cut(seg, "=")
+			key, err := url.QueryUnescape(rawKey)
+			if err != nil {
+				return "", ErrInvalidRedirectURI
+			}
+			if key == "code" || (state != "" && key == "state") {
+				continue
+			}
+			kept = append(kept, seg)
+		}
 	}
-	u.RawQuery = q.Encode()
+
+	kept = append(kept, "code="+url.QueryEscape(code))
+	if state != "" {
+		kept = append(kept, "state="+url.QueryEscape(state))
+	}
+	u.ForceQuery = false
+	u.RawQuery = strings.Join(kept, "&")
 	return u.String(), nil
 }
 
@@ -619,7 +655,7 @@ func parseFormOrJSON(r *web.Request, dst any) (map[string]string, error) {
 		return nil, err
 	}
 	if tooLarge {
-		return nil, errors.New("request body too large")
+		return nil, ErrRequestBodyTooLarge
 	}
 	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if mediaType == "application/json" || strings.HasSuffix(mediaType, "+json") {
@@ -655,6 +691,9 @@ func (s *Server) handleAuthorizeSubmit(r *web.Request) *web.Response {
 	var form authorizeSubmitInput
 	flat, err := parseFormOrJSON(r, &form)
 	if err != nil {
+		if errors.Is(err, ErrRequestBodyTooLarge) {
+			return applyHTMLSecurityHeaders(web.Text("Request body too large").WithStatus(http.StatusRequestEntityTooLarge))
+		}
 		return applyHTMLSecurityHeaders(web.Text("Invalid authorization request").WithStatus(http.StatusBadRequest))
 	}
 	if flat != nil {
@@ -724,10 +763,10 @@ func (s *Server) handleAuthorizeSubmit(r *web.Request) *web.Response {
 				"error_description": "Requested scope exceeds key permissions.",
 			}).WithStatus(http.StatusBadRequest))
 		}
-		if errors.Is(err, ErrMissingEncryptionKey) || errors.Is(err, ErrMissingCanonicalOrigin) {
-			return web.Fail(err)
+		if errors.Is(err, ErrInvalidChallenge) || errors.Is(err, ErrUnknownClient) || errors.Is(err, ErrInvalidRedirectURI) {
+			return applyHTMLSecurityHeaders(web.Text("Invalid authorization request").WithStatus(http.StatusBadRequest))
 		}
-		return applyHTMLSecurityHeaders(web.Text("Invalid authorization request").WithStatus(http.StatusBadRequest))
+		return web.Fail(err)
 	}
 
 	redirectTarget, err := BuildAuthorizeRedirect(form.RedirectURI, code, form.State)
@@ -796,8 +835,11 @@ func (s *Server) authenticateTokenClient(
 
 	cfg := s.Config()
 	client, err := s.Store().GetClient(ctx, expectedClientID, cfg.now())
-	if err != nil || client == nil {
+	if errors.Is(err, ErrNotFound) || (err == nil && client == nil) {
 		return oauthError(http.StatusUnauthorized, "invalid_client")
+	}
+	if err != nil {
+		return web.Fail(err)
 	}
 
 	switch client.TokenEndpointAuthMethod {
@@ -850,6 +892,9 @@ func (s *Server) handleToken(r *web.Request) *web.Response {
 	var payload tokenRequest
 	flat, err := parseFormOrJSON(r, &payload)
 	if err != nil {
+		if errors.Is(err, ErrRequestBodyTooLarge) {
+			return oauthError(http.StatusRequestEntityTooLarge, "invalid_request", "Request body too large.")
+		}
 		return oauthError(http.StatusBadRequest, "invalid_request")
 	}
 	if flat != nil {
@@ -914,22 +959,44 @@ func (s *Server) handleAuthorizationCodeGrant(r *web.Request, payload tokenReque
 		return oauthError(http.StatusBadRequest, "invalid_grant")
 	}
 
-	// All proofs verified — atomically consume the single-use authorization code.
-	consumed, err := s.Store().ConsumeAuthCode(r.Context(), codeHash, now)
+	// Unseal and prepare replacement tokens BEFORE consuming the single-use code so
+	// encryption or RNG failures never burn the authorization code.
+	rawAPIKey, err := s.unsealAPIKey(stored.APIKey)
 	if err != nil {
+		return web.Fail(err)
+	}
+
+	familyID := uuid.NewString()
+	prepared, err := s.prepareIssuedTokens(cfg, now, origin, familyID, stored.ClientID, stored.Scope, stored.Caller, rawAPIKey)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	ctx := r.Context()
+	store := s.Store()
+	if ex, ok := store.(AuthCodeExchanger); ok {
+		if _, err := ex.ExchangeAuthCode(ctx, codeHash, now, prepared.accessToken, prepared.refreshToken, prepared.extendClientUntil); err != nil {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrTokenReused) {
+				return oauthError(http.StatusBadRequest, "invalid_grant")
+			}
+			return web.Fail(err)
+		}
+		return tokenSuccessResponse(prepared, stored.Scope)
+	}
+
+	if errRes := s.extendClientExpiryOrRespond(ctx, stored.ClientID, now, prepared.extendClientUntil); errRes != nil {
+		return errRes
+	}
+
+	// All proofs verified — atomically consume the single-use authorization code.
+	if _, err := store.ConsumeAuthCode(ctx, codeHash, now); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return oauthError(http.StatusBadRequest, "invalid_grant")
 		}
 		return web.Fail(err)
 	}
 
-	rawAPIKey, err := s.unsealAPIKey(consumed.APIKey)
-	if err != nil {
-		return web.Fail(err)
-	}
-
-	familyID := uuid.NewString()
-	return s.mintTokenResponse(r.Context(), origin, familyID, consumed.ClientID, consumed.Scope, consumed.Caller, rawAPIKey)
+	return s.persistPreparedTokens(ctx, prepared, stored.Scope)
 }
 
 func (s *Server) handleRefreshTokenGrant(r *web.Request, payload tokenRequest) *web.Response {
@@ -1039,36 +1106,65 @@ func (s *Server) handleRefreshTokenGrant(r *web.Request, payload tokenRequest) *
 		grantedScope = strings.Join(narrowed, " ")
 	}
 
-	// All validations passed — atomically rotate the refresh token.
-	consumed, err := s.Store().ConsumeRefreshToken(r.Context(), rtHash, now)
+	// Generate and seal replacement tokens BEFORE consuming the refresh token so
+	// encryption or RNG failures never burn the previous refresh token.
+	prepared, err := s.prepareIssuedTokens(cfg, now, origin, stored.FamilyID, stored.ClientID, grantedScope, caller, rawAPIKey)
 	if err != nil {
+		return web.Fail(err)
+	}
+
+	ctx := r.Context()
+	store := s.Store()
+	if rot, ok := store.(RefreshTokenRotator); ok {
+		if _, err := rot.RotateRefreshToken(ctx, rtHash, now, prepared.accessToken, prepared.refreshToken, prepared.extendClientUntil); err != nil {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrTokenReused) {
+				return oauthError(http.StatusBadRequest, "invalid_grant")
+			}
+			return web.Fail(err)
+		}
+		return tokenSuccessResponse(prepared, grantedScope)
+	}
+
+	if errRes := s.extendClientExpiryOrRespond(ctx, stored.ClientID, now, prepared.extendClientUntil); errRes != nil {
+		return errRes
+	}
+
+	// All validations passed — atomically consume the refresh token.
+	if _, err := store.ConsumeRefreshToken(ctx, rtHash, now); err != nil {
 		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrTokenReused) {
 			return oauthError(http.StatusBadRequest, "invalid_grant")
 		}
 		return web.Fail(err)
 	}
 
-	return s.mintTokenResponse(r.Context(), origin, consumed.FamilyID, consumed.ClientID, grantedScope, caller, rawAPIKey)
+	return s.persistPreparedTokens(ctx, prepared, grantedScope)
 }
 
-func (s *Server) mintTokenResponse(
-	ctx context.Context,
+type preparedTokenIssuance struct {
+	accessToken       *AccessToken
+	refreshToken      *RefreshToken
+	rawAccessToken    string
+	rawRefreshToken   string
+	tokenTTL          time.Duration
+	extendClientUntil time.Time
+}
+
+func (s *Server) prepareIssuedTokens(
+	cfg Config,
+	now time.Time,
 	origin, familyID, clientID, scope string,
 	caller Caller,
 	apiKey string,
-) *web.Response {
-	cfg := s.Config()
-	now := cfg.now()
+) (*preparedTokenIssuance, error) {
 	tokenTTL := cfg.EffectiveTokenTTL()
 
 	atSealedKey, err := s.sealAPIKey(apiKey)
 	if err != nil {
-		return web.Fail(err)
+		return nil, err
 	}
-
 	atSuffix, err := randomToken(32)
 	if err != nil {
-		return web.Fail(err)
+		return nil, err
 	}
 	rawAccessToken := AccessTokenPrefix + atSuffix
 	at := &AccessToken{
@@ -1082,32 +1178,26 @@ func (s *Server) mintTokenResponse(
 		CreatedAt: now,
 		ExpiresAt: now.Add(tokenTTL),
 	}
-	if err := s.Store().SaveAccessToken(ctx, at); err != nil {
-		if errors.Is(err, ErrTokenReused) {
-			return oauthError(http.StatusBadRequest, "invalid_grant")
-		}
-		return web.Fail(err)
-	}
 
-	resp := map[string]any{
-		"access_token": rawAccessToken,
-		"token_type":   "Bearer",
-		"expires_in":   int64(tokenTTL.Seconds()),
-		"scope":        scope,
+	out := &preparedTokenIssuance{
+		accessToken:    at,
+		rawAccessToken: rawAccessToken,
+		tokenTTL:       tokenTTL,
 	}
 
 	if cfg.IssueRefreshTokens {
 		rtSealedKey, err := s.sealAPIKey(apiKey)
 		if err != nil {
-			return web.Fail(err)
+			return nil, err
 		}
 		rtSuffix, err := randomToken(32)
 		if err != nil {
-			return web.Fail(err)
+			return nil, err
 		}
 		rawRefreshToken := RefreshTokenPrefix + rtSuffix
 		rtExpiresAt := now.Add(cfg.EffectiveRefreshTokenTTL())
-		rt := &RefreshToken{
+		out.rawRefreshToken = rawRefreshToken
+		out.refreshToken = &RefreshToken{
 			TokenHash: HashToken("refresh-token", rawRefreshToken),
 			FamilyID:  familyID,
 			Issuer:    origin,
@@ -1118,26 +1208,72 @@ func (s *Server) mintTokenResponse(
 			CreatedAt: now,
 			ExpiresAt: rtExpiresAt,
 		}
-		if err := s.Store().SaveRefreshToken(ctx, rt); err != nil {
+		desiredExp := now.Add(cfg.EffectiveClientTTL())
+		if rtExpiresAt.After(desiredExp) {
+			desiredExp = rtExpiresAt
+		}
+		out.extendClientUntil = desiredExp
+	}
+
+	return out, nil
+}
+
+func (s *Server) extendClientExpiryOrRespond(ctx context.Context, clientID string, now, desiredExp time.Time) *web.Response {
+	if desiredExp.IsZero() {
+		return nil
+	}
+	store := s.Store()
+	var err error
+	if ext, ok := store.(ClientExpiryExtender); ok {
+		err = ext.ExtendClientExpiry(ctx, clientID, now, desiredExp)
+	} else {
+		var client *Client
+		client, err = store.GetClient(ctx, clientID, now)
+		if err == nil && client == nil {
+			err = ErrNotFound
+		}
+		if err == nil && !client.ExpiresAt.IsZero() && desiredExp.After(client.ExpiresAt) {
+			client.ExpiresAt = desiredExp
+			err = store.SaveClient(ctx, client)
+		}
+	}
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return oauthError(http.StatusUnauthorized, "invalid_client")
+		}
+		return web.Fail(err)
+	}
+	return nil
+}
+
+func (s *Server) persistPreparedTokens(ctx context.Context, prepared *preparedTokenIssuance, scope string) *web.Response {
+	store := s.Store()
+	if err := store.SaveAccessToken(ctx, prepared.accessToken); err != nil {
+		if errors.Is(err, ErrTokenReused) {
+			return oauthError(http.StatusBadRequest, "invalid_grant")
+		}
+		return web.Fail(err)
+	}
+	if prepared.refreshToken != nil {
+		if err := store.SaveRefreshToken(ctx, prepared.refreshToken); err != nil {
 			if errors.Is(err, ErrTokenReused) {
 				return oauthError(http.StatusBadRequest, "invalid_grant")
 			}
 			return web.Fail(err)
 		}
-		resp["refresh_token"] = rawRefreshToken
-
-		// Extend active client lifetime so valid refresh tokens aren't killed by stale client TTL.
-		if client, err := s.Store().GetClient(ctx, clientID, now); err == nil && client != nil {
-			desiredExp := now.Add(cfg.EffectiveClientTTL())
-			if rtExpiresAt.After(desiredExp) {
-				desiredExp = rtExpiresAt
-			}
-			if !client.ExpiresAt.IsZero() && desiredExp.After(client.ExpiresAt) {
-				client.ExpiresAt = desiredExp
-				_ = s.Store().SaveClient(ctx, client)
-			}
-		}
 	}
+	return tokenSuccessResponse(prepared, scope)
+}
 
+func tokenSuccessResponse(prepared *preparedTokenIssuance, scope string) *web.Response {
+	resp := map[string]any{
+		"access_token": prepared.rawAccessToken,
+		"token_type":   "Bearer",
+		"expires_in":   int64(prepared.tokenTTL.Seconds()),
+		"scope":        scope,
+	}
+	if prepared.rawRefreshToken != "" {
+		resp["refresh_token"] = prepared.rawRefreshToken
+	}
 	return applyCORSHeaders(web.JSON(resp))
 }

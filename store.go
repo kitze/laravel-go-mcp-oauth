@@ -2,6 +2,7 @@ package mcpoauth
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -45,6 +46,47 @@ type TokenStore interface {
 // verifying BetterAuth SHA-256 base64url or custom secret hashes).
 type ClientSecretAuthenticator interface {
 	VerifyClientSecret(ctx context.Context, client *Client, rawSecret string) (bool, error)
+}
+
+// ClientExpiryExtender is an optional interface a Store or ClientStore may implement
+// to atomically extend an expiring client's ExpiresAt without overwriting unrelated
+// client metadata. Implementations must leave non-expiring (zero ExpiresAt) clients
+// unchanged and only advance ExpiresAt when expiresAt is later than the current value.
+// Returns ErrNotFound if the client is missing or already expired at now.
+type ClientExpiryExtender interface {
+	ExtendClientExpiry(ctx context.Context, clientID string, now, expiresAt time.Time) error
+}
+
+// AuthCodeExchanger is an optional interface a Store may implement to atomically
+// consume an authorization code and persist the newly minted access token, optional
+// refresh token, and optional client lifetime extension in a single transaction.
+// On any error, neither code consumption nor any replacement writes may commit.
+type AuthCodeExchanger interface {
+	ExchangeAuthCode(ctx context.Context, codeHash string, now time.Time, newAccess *AccessToken, newRefresh *RefreshToken, extendClientUntil time.Time) (*AuthCode, error)
+}
+
+// RefreshTokenRotator is an optional interface a Store or TokenStore may implement
+// to atomically consume a refresh token and persist the replacement access token,
+// optional refresh token, and optional client lifetime extension in a single transaction.
+// If the refresh token was already used, implementations must revoke the token family
+// and return ErrTokenReused. On any other failure, the previous refresh token must
+// remain unconsumed and no replacement writes may commit.
+type RefreshTokenRotator interface {
+	RotateRefreshToken(ctx context.Context, tokenHash string, now time.Time, newAccess *AccessToken, newRefresh *RefreshToken, extendClientUntil time.Time) (*RefreshToken, error)
+}
+
+func sameInterfaceValue(a, b any) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() {
+		return false
+	}
+	if va.Type().Comparable() {
+		return a == b
+	}
+	return false
 }
 
 // Store defines the persistence contract for OAuth 2.1 clients, authorization codes,
@@ -109,12 +151,124 @@ func (c *CompositeStore) VerifyClientSecret(ctx context.Context, client *Client,
 	return constantTimeEqual(HashToken("client-secret", rawSecret), client.ClientSecretHash), nil
 }
 
+// ExtendClientExpiry delegates to ClientStore when it implements ClientExpiryExtender,
+// otherwise loads and updates the client expiration if it is expiring and earlier than expiresAt.
+func (c *CompositeStore) ExtendClientExpiry(ctx context.Context, clientID string, now, expiresAt time.Time) error {
+	if ext, ok := c.ClientStore.(ClientExpiryExtender); ok {
+		return ext.ExtendClientExpiry(ctx, clientID, now, expiresAt)
+	}
+	client, err := c.ClientStore.GetClient(ctx, clientID, now)
+	if err != nil {
+		return err
+	}
+	if client == nil {
+		return ErrNotFound
+	}
+	if !client.ExpiresAt.IsZero() && expiresAt.After(client.ExpiresAt) {
+		client.ExpiresAt = expiresAt
+		return c.ClientStore.SaveClient(ctx, client)
+	}
+	return nil
+}
+
+// ExchangeAuthCode delegates atomically when sub-stores share an AuthCodeExchanger;
+// otherwise extends client expiry before consuming the code and persisting minted tokens.
+func (c *CompositeStore) ExchangeAuthCode(
+	ctx context.Context,
+	codeHash string,
+	now time.Time,
+	newAccess *AccessToken,
+	newRefresh *RefreshToken,
+	extendClientUntil time.Time,
+) (*AuthCode, error) {
+	if sameInterfaceValue(c.AuthCodeStore, c.TokenStore) &&
+		(extendClientUntil.IsZero() || sameInterfaceValue(c.AuthCodeStore, c.ClientStore)) {
+		if ex, ok := c.AuthCodeStore.(AuthCodeExchanger); ok {
+			return ex.ExchangeAuthCode(ctx, codeHash, now, newAccess, newRefresh, extendClientUntil)
+		}
+	}
+
+	clientID := ""
+	if newAccess != nil {
+		clientID = newAccess.ClientID
+	} else if newRefresh != nil {
+		clientID = newRefresh.ClientID
+	}
+	if !extendClientUntil.IsZero() && clientID != "" {
+		if err := c.ExtendClientExpiry(ctx, clientID, now, extendClientUntil); err != nil {
+			return nil, err
+		}
+	}
+	consumed, err := c.AuthCodeStore.ConsumeAuthCode(ctx, codeHash, now)
+	if err != nil {
+		return nil, err
+	}
+	if newAccess != nil {
+		if err := c.TokenStore.SaveAccessToken(ctx, newAccess); err != nil {
+			return nil, err
+		}
+	}
+	if newRefresh != nil {
+		if err := c.TokenStore.SaveRefreshToken(ctx, newRefresh); err != nil {
+			return nil, err
+		}
+	}
+	return consumed, nil
+}
+
+// RotateRefreshToken delegates atomically when TokenStore implements RefreshTokenRotator
+// (extending client expiry beforehand when ClientStore is separate).
+func (c *CompositeStore) RotateRefreshToken(
+	ctx context.Context,
+	tokenHash string,
+	now time.Time,
+	newAccess *AccessToken,
+	newRefresh *RefreshToken,
+	extendClientUntil time.Time,
+) (*RefreshToken, error) {
+	if sameInterfaceValue(c.TokenStore, c.ClientStore) {
+		if rot, ok := c.TokenStore.(RefreshTokenRotator); ok {
+			return rot.RotateRefreshToken(ctx, tokenHash, now, newAccess, newRefresh, extendClientUntil)
+		}
+	}
+
+	clientID := ""
+	if newAccess != nil {
+		clientID = newAccess.ClientID
+	} else if newRefresh != nil {
+		clientID = newRefresh.ClientID
+	}
+	if !extendClientUntil.IsZero() && clientID != "" {
+		if err := c.ExtendClientExpiry(ctx, clientID, now, extendClientUntil); err != nil {
+			return nil, err
+		}
+	}
+	if rot, ok := c.TokenStore.(RefreshTokenRotator); ok {
+		return rot.RotateRefreshToken(ctx, tokenHash, now, newAccess, newRefresh, time.Time{})
+	}
+	consumed, err := c.TokenStore.ConsumeRefreshToken(ctx, tokenHash, now)
+	if err != nil {
+		return nil, err
+	}
+	if newAccess != nil {
+		if err := c.TokenStore.SaveAccessToken(ctx, newAccess); err != nil {
+			return nil, err
+		}
+	}
+	if newRefresh != nil {
+		if err := c.TokenStore.SaveRefreshToken(ctx, newRefresh); err != nil {
+			return nil, err
+		}
+	}
+	return consumed, nil
+}
+
 // PruneExpired prunes any underlying sub-stores that implement PruneExpired.
 func (c *CompositeStore) PruneExpired(ctx context.Context, now time.Time) (int64, error) {
 	var total int64
 	var prunedFallback bool
 	pruneSub := func(sub any) error {
-		if c.fallback != nil && sub == any(c.fallback) {
+		if c.fallback != nil && sameInterfaceValue(sub, c.fallback) {
 			if prunedFallback {
 				return nil
 			}
@@ -122,10 +276,10 @@ func (c *CompositeStore) PruneExpired(ctx context.Context, now time.Time) (int64
 		}
 		if p, ok := sub.(prunableStore); ok {
 			n, err := p.PruneExpired(ctx, now)
+			total += n
 			if err != nil {
 				return err
 			}
-			total += n
 		}
 		return nil
 	}
@@ -141,13 +295,20 @@ func (c *CompositeStore) PruneExpired(ctx context.Context, now time.Time) (int64
 	return total, nil
 }
 
-const defaultMemoryPruneThreshold = 256
+const (
+	defaultMemoryPruneThreshold = 256
+	defaultMemoryPruneInterval  = 5 * time.Minute
+)
 
-// MemoryStore is a thread-safe, memory-bounded in-memory Store.
+// MemoryStore is a thread-safe in-memory Store with capacity-bounded dynamic client
+// registrations (DefaultMaxClients) and automatic threshold- and time-based pruning
+// of expired codes, tokens, and revoked family markers.
 type MemoryStore struct {
 	mu              sync.RWMutex
 	maxClients      int
 	pruneThreshold  int
+	pruneInterval   time.Duration
+	lastPruned      time.Time
 	clients         map[string]*Client
 	authCodes       map[string]*AuthCode
 	accessTokens    map[string]*AccessToken
@@ -160,6 +321,7 @@ func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		maxClients:      DefaultMaxClients,
 		pruneThreshold:  defaultMemoryPruneThreshold,
+		pruneInterval:   defaultMemoryPruneInterval,
 		clients:         make(map[string]*Client),
 		authCodes:       make(map[string]*AuthCode),
 		accessTokens:    make(map[string]*AccessToken),
@@ -246,6 +408,126 @@ func (m *MemoryStore) GetClient(_ context.Context, clientID string, now time.Tim
 		return nil, ErrNotFound
 	}
 	return cloneClient(c), nil
+}
+
+func (m *MemoryStore) ExtendClientExpiry(_ context.Context, clientID string, now, expiresAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	c, ok := m.clients[clientID]
+	if !ok {
+		return ErrNotFound
+	}
+	if !c.ExpiresAt.IsZero() && !now.Before(c.ExpiresAt) {
+		return ErrNotFound
+	}
+	if !c.ExpiresAt.IsZero() && expiresAt.After(c.ExpiresAt) {
+		c.ExpiresAt = expiresAt
+	}
+	return nil
+}
+
+func (m *MemoryStore) ExchangeAuthCode(
+	_ context.Context,
+	codeHash string,
+	now time.Time,
+	newAccess *AccessToken,
+	newRefresh *RefreshToken,
+	extendClientUntil time.Time,
+) (*AuthCode, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	c, ok := m.authCodes[codeHash]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if !now.Before(c.ExpiresAt) {
+		delete(m.authCodes, codeHash)
+		return nil, ErrNotFound
+	}
+	if newAccess != nil && m.isFamilyRevokedLocked(newAccess.FamilyID, newAccess.CreatedAt) {
+		return nil, ErrTokenReused
+	}
+	if newRefresh != nil && m.isFamilyRevokedLocked(newRefresh.FamilyID, newRefresh.CreatedAt) {
+		return nil, ErrTokenReused
+	}
+	var client *Client
+	if !extendClientUntil.IsZero() {
+		var exists bool
+		client, exists = m.clients[c.ClientID]
+		if !exists || (!client.ExpiresAt.IsZero() && !now.Before(client.ExpiresAt)) {
+			return nil, ErrNotFound
+		}
+	}
+
+	delete(m.authCodes, codeHash)
+	if client != nil && !client.ExpiresAt.IsZero() && extendClientUntil.After(client.ExpiresAt) {
+		client.ExpiresAt = extendClientUntil
+	}
+	if !now.IsZero() {
+		m.maybePruneLocked(now)
+	}
+	if newAccess != nil {
+		m.accessTokens[newAccess.TokenHash] = cloneAccessToken(newAccess)
+	}
+	if newRefresh != nil {
+		m.refreshTokens[newRefresh.TokenHash] = cloneRefreshToken(newRefresh)
+	}
+	return cloneAuthCode(c), nil
+}
+
+func (m *MemoryStore) RotateRefreshToken(
+	_ context.Context,
+	tokenHash string,
+	now time.Time,
+	newAccess *AccessToken,
+	newRefresh *RefreshToken,
+	extendClientUntil time.Time,
+) (*RefreshToken, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	t, ok := m.refreshTokens[tokenHash]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if t.Used {
+		m.revokeFamilyLocked(t.FamilyID, now)
+		return nil, ErrTokenReused
+	}
+	if t.Revoked || !now.Before(t.ExpiresAt) || m.isFamilyRevokedLocked(t.FamilyID, now) {
+		return nil, ErrNotFound
+	}
+	if newAccess != nil && m.isFamilyRevokedLocked(newAccess.FamilyID, newAccess.CreatedAt) {
+		return nil, ErrTokenReused
+	}
+	if newRefresh != nil && m.isFamilyRevokedLocked(newRefresh.FamilyID, newRefresh.CreatedAt) {
+		return nil, ErrTokenReused
+	}
+	var client *Client
+	if !extendClientUntil.IsZero() {
+		var exists bool
+		client, exists = m.clients[t.ClientID]
+		if !exists || (!client.ExpiresAt.IsZero() && !now.Before(client.ExpiresAt)) {
+			return nil, ErrNotFound
+		}
+	}
+
+	t.Used = true
+	if client != nil && !client.ExpiresAt.IsZero() && extendClientUntil.After(client.ExpiresAt) {
+		client.ExpiresAt = extendClientUntil
+	}
+	if !now.IsZero() {
+		m.maybePruneLocked(now)
+	}
+	if newAccess != nil {
+		m.accessTokens[newAccess.TokenHash] = cloneAccessToken(newAccess)
+	}
+	if newRefresh != nil {
+		m.refreshTokens[newRefresh.TokenHash] = cloneRefreshToken(newRefresh)
+	}
+	return cloneRefreshToken(t), nil
 }
 
 func (m *MemoryStore) SaveAuthCode(_ context.Context, code *AuthCode) error {
@@ -416,13 +698,24 @@ func (m *MemoryStore) maybePruneLocked(now time.Time) {
 	if m.pruneThreshold < defaultMemoryPruneThreshold {
 		m.pruneThreshold = defaultMemoryPruneThreshold
 	}
+	if m.pruneInterval <= 0 {
+		m.pruneInterval = defaultMemoryPruneInterval
+	}
 	total := len(m.authCodes) + len(m.accessTokens) + len(m.refreshTokens) + len(m.revokedFamilies)
-	if total < m.pruneThreshold {
+	if total == 0 {
+		if m.lastPruned.IsZero() && !now.IsZero() {
+			m.lastPruned = now
+		}
+		return
+	}
+	if m.lastPruned.IsZero() && !now.IsZero() {
+		m.lastPruned = now
+	}
+	timeDue := !now.IsZero() && !m.lastPruned.IsZero() && now.Sub(m.lastPruned) >= m.pruneInterval
+	if total < m.pruneThreshold && !timeDue {
 		return
 	}
 	m.pruneExpiredLocked(now)
-	after := len(m.authCodes) + len(m.accessTokens) + len(m.refreshTokens) + len(m.revokedFamilies)
-	m.pruneThreshold = max(defaultMemoryPruneThreshold, after*2)
 }
 
 func (m *MemoryStore) pruneExpiredLocked(now time.Time) int64 {
@@ -456,6 +749,11 @@ func (m *MemoryStore) pruneExpiredLocked(now time.Time) int64 {
 			delete(m.revokedFamilies, fam)
 			pruned++
 		}
+	}
+	after := len(m.authCodes) + len(m.accessTokens) + len(m.refreshTokens) + len(m.revokedFamilies)
+	m.pruneThreshold = max(defaultMemoryPruneThreshold, after*2)
+	if !now.IsZero() {
+		m.lastPruned = now
 	}
 	return pruned
 }

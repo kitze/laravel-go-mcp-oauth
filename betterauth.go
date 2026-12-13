@@ -91,6 +91,13 @@ type BetterAuthClientStore interface {
 	SaveApplication(ctx context.Context, app *BetterAuthApplication) error
 }
 
+// BetterAuthClientExpiryExtender is an optional interface a BetterAuthClientStore
+// may implement to atomically update only an application's ExpiresAt column when
+// it is expiring and earlier than expiresAt, without touching other metadata.
+type BetterAuthClientExpiryExtender interface {
+	ExtendApplicationExpiry(ctx context.Context, clientID string, now, expiresAt time.Time) error
+}
+
 // BetterAuthAccessTokenReader looks up BetterAuth `oauthAccessToken` rows by token value or hash.
 // Returning (nil, nil) or (nil, ErrNotFound) indicates no matching token exists.
 type BetterAuthAccessTokenReader interface {
@@ -107,6 +114,27 @@ type BetterAuthTokenStore interface {
 	// if missing, revoked, or expired.
 	ConsumeRefreshToken(ctx context.Context, refreshTokenLookup string, now time.Time) (*BetterAuthAccessToken, error)
 	RevokeTokenFamily(ctx context.Context, familyID string) error
+}
+
+// BetterAuthAccessTokenConsentSaver is an optional interface a BetterAuthTokenStore
+// may implement to atomically persist an access token and its associated consent
+// record in a single transaction (committing both or neither).
+type BetterAuthAccessTokenConsentSaver interface {
+	SaveAccessTokenWithConsent(ctx context.Context, token *BetterAuthAccessToken, consent *BetterAuthConsent) error
+}
+
+// BetterAuthAccessTokenDeleter is an optional interface a BetterAuthTokenStore
+// may implement to delete a persisted access token row (used as compensating
+// cleanup when a separate non-transactional consent store write fails).
+type BetterAuthAccessTokenDeleter interface {
+	DeleteAccessToken(ctx context.Context, tokenLookup string) error
+}
+
+// BetterAuthRefreshTokenRotator is an optional interface a BetterAuthTokenStore
+// may implement to atomically consume a refresh token and persist its replacement
+// access token, optional refresh token, and optional consent in a single transaction.
+type BetterAuthRefreshTokenRotator interface {
+	RotateRefreshToken(ctx context.Context, refreshTokenLookup string, now time.Time, newAccess, newRefresh *BetterAuthAccessToken, consent *BetterAuthConsent) (*BetterAuthAccessToken, error)
 }
 
 // BetterAuthConsentReader looks up a user's `oauthConsent` grant for a client.
@@ -173,12 +201,17 @@ func normalizeStringList(items []string) []string {
 	if len(items) == 0 {
 		return nil
 	}
+	seen := make(map[string]struct{}, len(items))
 	out := make([]string, 0, len(items))
 	for _, item := range items {
 		s := strings.TrimSpace(item)
-		if s == "" || slices.Contains(out, s) {
+		if s == "" {
 			continue
 		}
+		if _, exists := seen[s]; exists {
+			continue
+		}
+		seen[s] = struct{}{}
 		out = append(out, s)
 	}
 	if len(out) == 0 {
@@ -191,11 +224,34 @@ func intersectScopes(granted, allowed []string) []string {
 	if len(granted) == 0 || len(allowed) == 0 {
 		return nil
 	}
-	allowedSet := normalizeStringList(allowed)
-	hasWildcard := slices.Contains(allowedSet, "*")
+	allowedSet := make(map[string]struct{}, len(allowed))
+	hasWildcard := false
+	for _, item := range allowed {
+		s := strings.TrimSpace(item)
+		if s == "" {
+			continue
+		}
+		if s == "*" {
+			hasWildcard = true
+		}
+		allowedSet[s] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(granted))
 	out := make([]string, 0, len(granted))
-	for _, s := range normalizeStringList(granted) {
-		if hasWildcard || slices.Contains(allowedSet, s) {
+	for _, item := range granted {
+		s := strings.TrimSpace(item)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		if hasWildcard {
+			out = append(out, s)
+			continue
+		}
+		if _, ok := allowedSet[s]; ok {
 			out = append(out, s)
 		}
 	}
@@ -261,6 +317,36 @@ func (a *BetterAuthClientAdapter) SaveClient(ctx context.Context, client *Client
 		ExpiresAt:               client.ExpiresAt,
 	}
 	return a.store.SaveApplication(ctx, app)
+}
+
+// ExtendClientExpiry updates only an expiring BetterAuth application's ExpiresAt
+// when expiresAt is later than its current ExpiresAt, preserving all other fields
+// (ID, Name, UserID, Type, ClientSecret, ClientSecretHash, etc.).
+func (a *BetterAuthClientAdapter) ExtendClientExpiry(ctx context.Context, clientID string, now, expiresAt time.Time) error {
+	if a == nil || a.store == nil || strings.TrimSpace(clientID) == "" {
+		return ErrNotFound
+	}
+	if ext, ok := a.store.(BetterAuthClientExpiryExtender); ok {
+		return ext.ExtendApplicationExpiry(ctx, clientID, now, expiresAt)
+	}
+	app, err := a.store.FindApplication(ctx, clientID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if app == nil || app.Disabled {
+		return ErrNotFound
+	}
+	if !app.ExpiresAt.IsZero() && !now.Before(app.ExpiresAt) {
+		return ErrNotFound
+	}
+	if !app.ExpiresAt.IsZero() && expiresAt.After(app.ExpiresAt) {
+		app.ExpiresAt = expiresAt
+		return a.store.SaveApplication(ctx, app)
+	}
+	return nil
 }
 
 // GetClient loads and validates an enabled, unexpired client from `oauthApplication`.
@@ -372,10 +458,7 @@ func NewBetterAuthTokenAdapter(cfg BetterAuthTokenAdapterConfig) *BetterAuthToke
 	return &BetterAuthTokenAdapter{cfg: cfg}
 }
 
-func (a *BetterAuthTokenAdapter) SaveAccessToken(ctx context.Context, token *AccessToken) error {
-	if a == nil || a.cfg.Tokens == nil || token == nil {
-		return ErrNotFound
-	}
+func (a *BetterAuthTokenAdapter) buildAccessTokenAndConsent(token *AccessToken) (*BetterAuthAccessToken, *BetterAuthConsent) {
 	scopes := normalizeStringList(strings.Fields(token.Scope))
 	baTok := &BetterAuthAccessToken{
 		AccessToken:          token.TokenHash,
@@ -390,26 +473,68 @@ func (a *BetterAuthTokenAdapter) SaveAccessToken(ctx context.Context, token *Acc
 		Revoked:              token.Revoked,
 		CreatedAt:            token.CreatedAt,
 	}
-	if err := a.cfg.Tokens.SaveAccessToken(ctx, baTok); err != nil {
-		return err
-	}
-	if a.cfg.RecordConsentOnGrant && a.cfg.Consents != nil && token.Caller.UserID != "" && token.ClientID != "" {
+	var consent *BetterAuthConsent
+	if a.cfg.RecordConsentOnGrant && token.Caller.UserID != "" && token.ClientID != "" {
 		now := token.CreatedAt
 		if now.IsZero() {
 			now = time.Now().UTC()
 		}
-		if err := a.cfg.Consents.SaveConsent(ctx, &BetterAuthConsent{
+		consent = &BetterAuthConsent{
 			ClientID:     token.ClientID,
 			UserID:       token.Caller.UserID,
 			Scopes:       scopes,
 			ConsentGiven: true,
 			CreatedAt:    now,
 			UpdatedAt:    now,
-		}); err != nil {
-			return err
 		}
 	}
-	return nil
+	return baTok, consent
+}
+
+func buildBetterAuthRefreshToken(token *RefreshToken) *BetterAuthAccessToken {
+	if token == nil {
+		return nil
+	}
+	return &BetterAuthAccessToken{
+		RefreshToken:          token.TokenHash,
+		FamilyID:              token.FamilyID,
+		Issuer:                token.Issuer,
+		ClientID:              token.ClientID,
+		UserID:                token.Caller.UserID,
+		APIKeyID:              token.Caller.APIKeyID,
+		APIKey:                token.APIKey,
+		Scopes:                normalizeStringList(strings.Fields(token.Scope)),
+		RefreshTokenExpiresAt: token.ExpiresAt,
+		Used:                  token.Used,
+		Revoked:               token.Revoked,
+		CreatedAt:             token.CreatedAt,
+	}
+}
+
+func (a *BetterAuthTokenAdapter) SaveAccessToken(ctx context.Context, token *AccessToken) error {
+	if a == nil || a.cfg.Tokens == nil || token == nil {
+		return ErrNotFound
+	}
+	baTok, consent := a.buildAccessTokenAndConsent(token)
+	if consent != nil {
+		if saver, ok := a.cfg.Tokens.(BetterAuthAccessTokenConsentSaver); ok &&
+			(a.cfg.Consents == nil || sameInterfaceValue(a.cfg.Tokens, a.cfg.Consents)) {
+			return saver.SaveAccessTokenWithConsent(ctx, baTok, consent)
+		}
+		if a.cfg.Consents != nil {
+			if err := a.cfg.Tokens.SaveAccessToken(ctx, baTok); err != nil {
+				return err
+			}
+			if err := a.cfg.Consents.SaveConsent(ctx, consent); err != nil {
+				if del, ok := a.cfg.Tokens.(BetterAuthAccessTokenDeleter); ok {
+					_ = del.DeleteAccessToken(ctx, baTok.AccessToken)
+				}
+				return err
+			}
+			return nil
+		}
+	}
+	return a.cfg.Tokens.SaveAccessToken(ctx, baTok)
 }
 
 func (a *BetterAuthTokenAdapter) GetAccessToken(ctx context.Context, tokenHash string, now time.Time) (*AccessToken, error) {
@@ -454,21 +579,66 @@ func (a *BetterAuthTokenAdapter) SaveRefreshToken(ctx context.Context, token *Re
 	if a == nil || a.cfg.Tokens == nil || token == nil {
 		return ErrNotFound
 	}
-	baTok := &BetterAuthAccessToken{
-		RefreshToken:          token.TokenHash,
-		FamilyID:              token.FamilyID,
-		Issuer:                token.Issuer,
-		ClientID:              token.ClientID,
-		UserID:                token.Caller.UserID,
-		APIKeyID:              token.Caller.APIKeyID,
-		APIKey:                token.APIKey,
-		Scopes:                normalizeStringList(strings.Fields(token.Scope)),
-		RefreshTokenExpiresAt: token.ExpiresAt,
-		Used:                  token.Used,
-		Revoked:               token.Revoked,
-		CreatedAt:             token.CreatedAt,
+	return a.cfg.Tokens.SaveAccessToken(ctx, buildBetterAuthRefreshToken(token))
+}
+
+// RotateRefreshToken atomically rotates a refresh token when the underlying
+// BetterAuthTokenStore implements BetterAuthRefreshTokenRotator, and otherwise
+// falls back to ConsumeRefreshToken followed by saving the replacement tokens.
+func (a *BetterAuthTokenAdapter) RotateRefreshToken(
+	ctx context.Context,
+	tokenHash string,
+	now time.Time,
+	newAccess *AccessToken,
+	newRefresh *RefreshToken,
+	_ time.Time,
+) (*RefreshToken, error) {
+	if a == nil || a.cfg.Tokens == nil || tokenHash == "" {
+		return nil, ErrNotFound
 	}
-	return a.cfg.Tokens.SaveAccessToken(ctx, baTok)
+	var newBAccess *BetterAuthAccessToken
+	var consent *BetterAuthConsent
+	if newAccess != nil {
+		newBAccess, consent = a.buildAccessTokenAndConsent(newAccess)
+	}
+	newBRefresh := buildBetterAuthRefreshToken(newRefresh)
+
+	if rot, ok := a.cfg.Tokens.(BetterAuthRefreshTokenRotator); ok &&
+		(consent == nil || a.cfg.Consents == nil || sameInterfaceValue(a.cfg.Tokens, a.cfg.Consents)) {
+		baTok, err := rot.RotateRefreshToken(ctx, tokenHash, now, newBAccess, newBRefresh, consent)
+		if err != nil {
+			if errors.Is(err, ErrTokenReused) {
+				return nil, ErrTokenReused
+			}
+			if errors.Is(err, ErrNotFound) {
+				return nil, ErrNotFound
+			}
+			return nil, err
+		}
+		if baTok == nil || baTok.IsRevoked() {
+			return nil, ErrNotFound
+		}
+		if !baTok.RefreshTokenExpiresAt.IsZero() && !now.Before(baTok.RefreshTokenExpiresAt) {
+			return nil, ErrNotFound
+		}
+		return betterAuthTokenToRefresh(tokenHash, baTok), nil
+	}
+
+	consumed, err := a.ConsumeRefreshToken(ctx, tokenHash, now)
+	if err != nil {
+		return nil, err
+	}
+	if newAccess != nil {
+		if err := a.SaveAccessToken(ctx, newAccess); err != nil {
+			return nil, err
+		}
+	}
+	if newRefresh != nil {
+		if err := a.SaveRefreshToken(ctx, newRefresh); err != nil {
+			return nil, err
+		}
+	}
+	return consumed, nil
 }
 
 func (a *BetterAuthTokenAdapter) GetRefreshToken(ctx context.Context, tokenHash string) (*RefreshToken, error) {
@@ -565,8 +735,36 @@ type BetterAuthStore struct {
 	cfg BetterAuthStoreConfig
 }
 
+// NewStrictBetterAuthStore creates a BetterAuthStore requiring all persistent
+// repositories (Clients, Tokens, and Codes) to be configured explicitly, preventing
+// accidental process-local in-memory fallbacks in multi-instance deployments.
+// When RecordConsentOnGrant is enabled, Consents must also be provided unless
+// Tokens implements BetterAuthAccessTokenConsentSaver.
+func NewStrictBetterAuthStore(cfg BetterAuthStoreConfig) (*BetterAuthStore, error) {
+	var missing []string
+	if cfg.Clients == nil {
+		missing = append(missing, "Clients")
+	}
+	if cfg.Tokens == nil {
+		missing = append(missing, "Tokens")
+	}
+	if cfg.Codes == nil {
+		missing = append(missing, "Codes")
+	}
+	if cfg.RecordConsentOnGrant && cfg.Consents == nil {
+		if _, ok := cfg.Tokens.(BetterAuthAccessTokenConsentSaver); !ok {
+			missing = append(missing, "Consents")
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("%w: missing %s", ErrIncompleteStoreConfig, strings.Join(missing, ", "))
+	}
+	return NewBetterAuthStore(cfg), nil
+}
+
 // NewBetterAuthStore creates a Store backed by BetterAuth OAuth 2.1 repositories.
 // Any omitted sub-repository (Clients, Tokens, Codes) falls back to an in-memory store.
+// For multi-instance deployments, prefer NewStrictBetterAuthStore.
 func NewBetterAuthStore(cfg BetterAuthStoreConfig) *BetterAuthStore {
 	var clients ClientStore
 	if cfg.Clients != nil {
