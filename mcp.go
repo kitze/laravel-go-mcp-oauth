@@ -424,7 +424,7 @@ func (s *Server) handleToolCallPayload(
 	result, err := rt.handler(ctx, *caller, argsRaw)
 	if err != nil {
 		var rpcErr *RPCError
-		if errors.As(err, &rpcErr) {
+		if errors.As(err, &rpcErr) && rpcErr != nil {
 			return jsonRPCErrorPayload(id, rpcErr.Code, rpcErr.Message, rpcErr.Data), ""
 		}
 		// Sanitize internal errors so DB/SQL internals never leak to MCP clients.
@@ -499,7 +499,7 @@ func (s *Server) handleResourceReadPayload(
 	contents, err := rr.handler(ctx, *caller, uri)
 	if err != nil {
 		var rpcErr *RPCError
-		if errors.As(err, &rpcErr) {
+		if errors.As(err, &rpcErr) && rpcErr != nil {
 			return jsonRPCErrorPayload(id, rpcErr.Code, rpcErr.Message, rpcErr.Data), ""
 		}
 		return jsonRPCErrorPayload(id, ErrCodeInternal, "Resource read failed.", nil), ""
